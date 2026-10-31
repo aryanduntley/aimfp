@@ -10,6 +10,10 @@ Files updated:
   - aimfp-plugin/.mcp.json      ("aimfp==X.Y.Z" — the plugin launches the
                                  matching PyPI release, cached by uvx, so it
                                  starts offline and updates with the plugin)
+  - server.json                 (MCP Registry: top-level "version" AND
+                                 packages[0].version — both must name a
+                                 release already on PyPI before
+                                 `mcp-publisher publish`)
 
 After bumping, runs: rm -rf build dist src/*.egg-info && python3 -m build --no-isolation
 """
@@ -47,6 +51,15 @@ VERSION_FILES = {
         "path": ROOT / "aimfp-plugin" / ".mcp.json",
         "pattern": r'("aimfp==)[^"]+(")',
         "replace": r'\g<1>{version}\2',
+    },
+    # Two "version" keys: the server entry and its PyPI package. "count"
+    # is how many matches must be rewritten (default 1); anything else
+    # leaves the file untouched and reports FAILED.
+    "server.json": {
+        "path": ROOT / "server.json",
+        "pattern": r'^(\s*"version"\s*:\s*")[^"]+(")',
+        "replace": r'\g<1>{version}\2',
+        "count": 2,
     },
 }
 
@@ -137,11 +150,7 @@ def check_schema_versions() -> None:
         print("  All schema versions consistent.")
 
 
-def extract_current(name: str, info: dict) -> str | None:
-    text = info["path"].read_text()
-    m = re.search(info["pattern"], text, re.MULTILINE)
-    if not m:
-        return None
+def _match_version(m: re.Match) -> str:
     # Every pattern is structured as (prefix")<version>("): group 1 is the
     # prefix ending at the opening quote, group 2 is the closing quote, and
     # the version is whatever sits between them. (Searching for the first
@@ -152,16 +161,36 @@ def extract_current(name: str, info: dict) -> str | None:
     return full_match[len(prefix):len(full_match) - len(suffix)]
 
 
-def update_file(info: dict, new_version: str) -> bool:
+def extract_current(name: str, info: dict) -> str | None:
     text = info["path"].read_text()
+    expected = info.get("count", 1)
+    found = [
+        _match_version(m)
+        for m in re.finditer(info["pattern"], text, re.MULTILINE)
+    ][:expected]
+    if len(found) < expected:
+        return None
+    distinct = sorted(set(found))
+    # Disagreeing fields inside one file show as "a / b" so the out-of-sync
+    # check below catches them too
+    return " / ".join(distinct)
+
+
+def update_file(info: dict, new_version: str) -> bool:
+    if not info["path"].exists():
+        return False
+    text = info["path"].read_text()
+    expected = info.get("count", 1)
     new_text, count = re.subn(
         info["pattern"],
         info["replace"].format(version=new_version),
         text,
-        count=1,
+        count=expected,
         flags=re.MULTILINE,
     )
-    if count == 0:
+    # All-or-nothing: a partial rewrite (e.g. one of server.json's two
+    # versions) would publish a mismatched registry entry
+    if count != expected:
         return False
     info["path"].write_text(new_text)
     return True

@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.aryanduntley/aimfp",
+  "title": "AIMFP",
+  "description": "Database-driven directives and project tracking for modular functional-procedural AI coding",
+  "repository": {
+    "url": "https://github.com/aryanduntley/aimfp",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/aryanduntley/aimfp",
+  "version": "1.70.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "aimfp",
+      "version": "1.70.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

@@ -2,6 +2,8 @@
 
 [![PyPI](https://img.shields.io/pypi/v/aimfp)](https://pypi.org/project/aimfp/)
 
+<!-- mcp-name: io.github.aryanduntley/aimfp -->
+
 > **A language-agnostic programming paradigm designed for AI-generated and AI-maintained codebases**
 
 ---
