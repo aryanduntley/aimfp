@@ -41,6 +41,15 @@ from ..utils import (
     get_return_statements,
 )
 from ._common import intercomm_present, project_db_rel_path
+from .db_guard import (
+    _effect_db_snapshot,
+    _effect_pause_watchdog,
+    _effect_probe_exclusive,
+    _effect_restore_db,
+    _effect_resume_watchdog,
+    _effect_take_merge_backup,
+    snapshot_problems,
+)
 from .export import export_state_changeset
 from .apply import apply_state_changeset
 
@@ -79,36 +88,133 @@ def _staged_paths(project_root: str) -> List[str]:
     return [p for p in out.splitlines() if p] if rc == 0 else []
 
 
-def _effect_source_merge(project_root: str, branch: str) -> Dict[str, Any]:
+def _db_differs_from_head(project_root: str, db_rel: str) -> bool:
+    """Effect: True when the working project.db's bytes differ from HEAD's (or git can't tell)."""
+    rc, _out, _err = _git(project_root, ["diff", "--quiet", "HEAD", "--", db_rel])
+    return rc != 0
+
+
+def _effect_restore_or_error(backup_path: str, db_path: str) -> Optional[str]:
+    """Effect: restore main's DB from the pre-merge backup; None on success, else the error."""
+    try:
+        _effect_restore_db(backup_path, db_path)
+        return None
+    except (OSError, sqlite3.Error) as e:
+        return f"restoring project.db from {backup_path} FAILED ({e}); restore it by hand"
+
+
+def _effect_abort_and_restore(project_root: str, db_path: str, backup_path: str,
+                              reason: str, abort_merge: bool) -> Dict[str, Any]:
+    """
+    Effect: undo the source merge (git merge --abort) and put main's DB content back.
+
+    The abort rewrites project.db to HEAD too, so the restore always runs after it.
+    Returns the source_merge error dict for merge_worker_branch to surface.
+    """
+    abort_err = None
+    if abort_merge:
+        rc, _out, err = _git(project_root, ["merge", "--abort"])
+        if rc != 0:
+            # git refuses to abort while project.db differs from the index (e.g. a failed
+            # checkout left another file at the path). The backup holds main's content, so
+            # drop the file, take HEAD's, and abort again.
+            db_rel = project_db_rel_path(project_root)
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.remove(db_path + suffix)
+                except OSError:
+                    pass
+            _git(project_root, ["checkout", "HEAD", "--", db_rel])
+            rc, _out, err = _git(project_root, ["merge", "--abort"])
+            if rc != 0:
+                abort_err = f"git merge --abort failed ({err or rc}); finish it by hand"
+    restore_err = _effect_restore_or_error(backup_path, db_path)
+    detail = f"{reason}. Main's project.db was restored from {backup_path}."
+    if restore_err:
+        detail = f"{reason}. {restore_err}."
+    if abort_err:
+        detail = f"{detail} {abort_err}."
+    return {"merged_paths": [], "conflicts": [], "error": detail, "in_progress": False}
+
+
+def _effect_source_merge(project_root: str, branch: str, backup: Dict[str, Any]) -> Dict[str, Any]:
     """
     Effect: text-merge `branch`'s source into the working tree, KEEPING main's project.db.
 
     Leaves the merge uncommitted (the master reviews + commits source together with the
-    applied DB). Returns {merged_paths, conflicts, error?, in_progress}.
+    applied DB). Returns {merged_paths, conflicts, error?, in_progress, watchdog_paused}.
+
+    git rewrites project.db (unlink + O_CREAT|O_EXCL) in the pre-merge checkout, the merge,
+    and the post-merge checkout, so the DB must not be in use meanwhile (2026-11-13
+    incident). The sequence:
+      1. pause the watchdog and prove no other connection holds project.db
+      2. git checkout HEAD -- project.db (git refuses to merge over a modified DB)
+      3. git merge --no-commit --no-ff <branch>
+      4. git checkout HEAD -- project.db (drop the branch's blob; resolves a DB conflict)
+      5. write main's content back from the verified pre-merge backup, through SQLite.
+         This keeps uncommitted DB writes instead of silently discarding them (the
+         2026-11-10 symptom): the changeset is the ONLY thing allowed to move DB state.
+      6. verify integrity, core tables and row counts against the pre-merge snapshot
+    Any failed git step or failed check aborts the merge and restores the backup, so
+    apply never runs on a bad DB. The watchdog is restarted whatever happens.
     """
-    # The changeset is the ONLY thing allowed to move DB state, and the working project.db
-    # IS current-main here. Reset it to HEAD first so byte-level drift left by other tools
-    # opening it (e.g. SQLite WAL checkpoints) doesn't make git refuse the merge as dirty.
     db_rel = project_db_rel_path(project_root)
-    _git(project_root, ["checkout", "HEAD", "--", db_rel])
+    db_path = get_project_db_path(project_root)
+    backup_path = backup["path"]
+    expected = backup["snapshot"].get("counts")
 
-    rc, _out, err = _git(project_root, ["merge", "--no-commit", "--no-ff", branch])
-    conflicts = _unmerged_paths(project_root)
+    paused = _effect_pause_watchdog(project_root)
+    try:
+        busy = _effect_probe_exclusive(db_path)
+        if busy:
+            return {"merged_paths": [], "conflicts": [], "error": busy, "in_progress": False}
 
-    # Whatever happened to project.db in the merge, restore it to HEAD (main): the changeset
-    # is the only thing allowed to move DB state. This also resolves a DB merge conflict.
-    _git(project_root, ["checkout", "HEAD", "--", db_rel])
+        rc, _out, err = _git(project_root, ["checkout", "HEAD", "--", db_rel])
+        if rc != 0:
+            return _effect_abort_and_restore(
+                project_root, db_path, backup_path,
+                f"git checkout of {db_rel} before the merge failed: {err or rc}",
+                abort_merge=False)
 
-    if rc != 0 and not conflicts:
-        # Not a conflict — a genuine merge error (dirty tree, unknown ref, etc.). Abort to
-        # leave the tree as we found it.
-        _git(project_root, ["merge", "--abort"])
-        return {"merged_paths": [], "conflicts": [], "error": err or "git merge failed",
-                "in_progress": False}
+        merge_rc, _out, merge_err = _git(project_root, ["merge", "--no-commit", "--no-ff", branch])
+        conflicts = _unmerged_paths(project_root)
 
-    merged_paths = [p for p in _staged_paths(project_root)
-                    if p != db_rel and p not in conflicts]
-    return {"merged_paths": merged_paths, "conflicts": conflicts, "in_progress": True}
+        rc, _out, err = _git(project_root, ["checkout", "HEAD", "--", db_rel])
+        if rc != 0:
+            return _effect_abort_and_restore(
+                project_root, db_path, backup_path,
+                f"git checkout of {db_rel} after the merge failed: {err or rc}",
+                abort_merge=True)
+
+        if merge_rc != 0 and not conflicts:
+            # Not a conflict — a genuine merge error (dirty tree, unknown ref, etc.). Abort to
+            # leave the tree as we found it.
+            reason = f"git merge failed: {merge_err or 'git merge failed'}"
+            if db_rel in (merge_err or ""):
+                reason = (f"another process wrote {db_rel} while the merge ran, so git "
+                          f"refused to merge over it. Close other AIMFP sessions and anything "
+                          f"else holding project.db, then merge again ({merge_err})")
+            return _effect_abort_and_restore(
+                project_root, db_path, backup_path, reason, abort_merge=True)
+
+        restore_err = _effect_restore_or_error(backup_path, db_path)
+        if restore_err:
+            _git(project_root, ["merge", "--abort"])
+            return {"merged_paths": [], "conflicts": [], "error": restore_err, "in_progress": False}
+
+        problems = snapshot_problems(_effect_db_snapshot(db_path), expected)
+        if problems:
+            return _effect_abort_and_restore(
+                project_root, db_path, backup_path,
+                f"project.db failed verification after the source merge: {'; '.join(problems)}",
+                abort_merge=True)
+
+        merged_paths = [p for p in _staged_paths(project_root)
+                        if p != db_rel and p not in conflicts]
+        return {"merged_paths": merged_paths, "conflicts": conflicts, "in_progress": True}
+    finally:
+        if paused:
+            _effect_resume_watchdog(project_root)
 
 
 # ============================================================================
@@ -190,8 +296,15 @@ def merge_worker_branch(
     Returns:
         Result with data={applied[], conflicts[], minted_ids[], backup_path,
             base_main_commit, source_merge{merged_paths,conflicts}, changeset_id,
-            summary, branch, worker_id, status, intercomm_present}.
+            summary, branch, worker_id, status, intercomm_present, merge_backup_path,
+            working_db_had_uncommitted_changes}.
         Idempotent; conflicts are structured data for review (never guessed).
+
+    Safety: a verified backup of main's project.db (SQLite backup API, in
+    <project folder>/backups/pre-merge-*.db) is taken before any git step. With
+    source="auto" the watchdog is paused and exclusive access to project.db is proven
+    before git rewrites it; main's content (uncommitted writes included) is written back
+    and verified before apply. Any failure aborts the source merge and restores the backup.
     """
     try:
         project_root = resolve_project_root()
@@ -211,6 +324,18 @@ def merge_worker_branch(
                       f"and is this a git repo? Pass base_commit explicitly.",
             )
 
+    # 0. verified backup of main's DB before anything touches it (git or apply). Records
+    #    whether the working DB carried writes not yet committed; they are kept, not reset.
+    db_path = get_project_db_path(project_root)
+    if not database_exists(db_path):
+        return Result(success=False, error="Project database (current main) not found")
+    db_uncommitted = _db_differs_from_head(project_root, project_db_rel_path(project_root))
+    backup = _effect_take_merge_backup(project_root, db_path, branch)
+    if backup.get("error"):
+        return Result(success=False, error=backup["error"])
+    guard = {"merge_backup_path": backup["path"],
+             "working_db_had_uncommitted_changes": db_uncommitted}
+
     # 1. export (persists server-side; we drive apply by the inline object we already hold)
     exported = export_state_changeset(base_commit, branch, worker_id)
     if not exported.success:
@@ -222,16 +347,18 @@ def merge_worker_branch(
     # 2. source text-merge (optional), keeping main's project.db
     source_merge: Dict[str, Any] = {"merged_paths": [], "conflicts": [], "in_progress": False}
     if source == "auto":
-        source_merge = _effect_source_merge(project_root, branch)
+        source_merge = _effect_source_merge(project_root, branch, backup)
         if source_merge.get("error"):
-            return Result(success=False, error=f"source merge failed: {source_merge['error']}")
+            return Result(success=False, error=f"source merge failed: {source_merge['error']}",
+                          data={**guard, "changeset_id": changeset_id})
         if source_merge["conflicts"] and on_conflict == "abort":
-            _git(project_root, ["merge", "--abort"])
+            aborted = _effect_abort_and_restore(
+                project_root, db_path, backup["path"],
+                "source merge has conflicts and on_conflict='abort'", abort_merge=True)
             return Result(
                 success=False,
-                error="source merge has conflicts and on_conflict='abort'; aborted before "
-                      "applying DB state.",
-                data={"source_merge": source_merge, "changeset_id": changeset_id},
+                error=f"{aborted['error']} Aborted before applying DB state.",
+                data={**guard, "source_merge": source_merge, "changeset_id": changeset_id},
             )
 
     # 3. apply the changeset onto main's project.db
@@ -240,7 +367,7 @@ def merge_worker_branch(
         return Result(
             success=False,
             error=f"apply failed: {applied.error}",
-            data={"source_merge": source_merge, "changeset_id": changeset_id,
+            data={**guard, "source_merge": source_merge, "changeset_id": changeset_id,
                   "backup_path": (applied.data or {}).get("backup_path")},
         )
 
@@ -254,6 +381,7 @@ def merge_worker_branch(
 
     data = dict(applied.data)
     data.update({
+        **guard,
         "source_merge": source_merge,
         "changeset_id": changeset_id,
         "summary": summary,

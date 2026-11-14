@@ -261,7 +261,7 @@ def aimfp_init(project_root: str, init_git: bool = True) -> Result:
         project_schema_path = _get_schema_path("project.sql")
         infra_sql_path = _get_initialization_path("standard_infrastructure.sql")
 
-        conn = _open_connection(project_db_path)
+        conn = _open_connection(project_db_path, create=True)
         try:
             # Load and execute project schema
             with open(project_schema_path, 'r') as f:
@@ -299,7 +299,7 @@ def aimfp_init(project_root: str, init_git: bool = True) -> Result:
         step = 5
         prefs_schema_path = _get_schema_path("user_preferences.sql")
 
-        conn = _open_connection(prefs_db_path)
+        conn = _open_connection(prefs_db_path, create=True)
         try:
             with open(prefs_schema_path, 'r') as f:
                 schema_sql = f.read()

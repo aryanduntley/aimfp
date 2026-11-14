@@ -297,3 +297,126 @@ def test_core_db_opens_from_a_readonly_directory():
             os.chmod(tmp, 0o755)
     finally:
         shutil.rmtree(tmp)
+
+
+# ============================================================================
+# Never create a missing database (2026-11-13 merge_worker_branch incident)
+# ============================================================================
+#
+# git checkout/merge replaces project.db by unlink + O_CREAT|O_EXCL. A
+# read-write open that lands in that window used to create a 4096-byte,
+# table-less WAL database, git then failed with "File exists", and the empty
+# file was what the merge carried on with. A read-write open must fail on a
+# missing path; only schema builders opt into create=True.
+
+def test_readwrite_open_of_missing_path_raises_and_creates_nothing():
+    tmp = tempfile.mkdtemp()
+    try:
+        missing = os.path.join(tmp, "project.db")
+        with pytest.raises(sqlite3.OperationalError):
+            _open_connection(missing)
+        assert not os.path.exists(missing)
+        assert not os.path.exists(missing + "-wal")
+        assert not os.path.exists(missing + "-shm")
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_readonly_open_of_missing_path_raises_and_creates_nothing():
+    tmp = tempfile.mkdtemp()
+    try:
+        missing = os.path.join(tmp, "project.db")
+        with pytest.raises(sqlite3.OperationalError):
+            _open_connection(missing, readonly=True)
+        assert not os.path.exists(missing)
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_create_true_creates_a_wal_database():
+    tmp = tempfile.mkdtemp()
+    try:
+        path = os.path.join(tmp, "new.db")
+        conn = _open_connection(path, create=True)
+        try:
+            conn.execute("CREATE TABLE t (x INTEGER)")
+            conn.commit()
+        finally:
+            conn.close()
+        assert _journal_byte(path) == _WAL
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_readwrite_open_handles_uri_hostile_paths():
+    """The rw path is now a URI too: '?', '#' and '%' in a path must not be parsed."""
+    tmp = tempfile.mkdtemp()
+    try:
+        hostile = os.path.join(tmp, "we?ird #dir %20")
+        os.makedirs(hostile)
+        db_path = _make_db(hostile)
+        conn = _open_connection(db_path)
+        try:
+            assert conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 3
+        finally:
+            conn.close()
+        created = os.path.join(hostile, "c?#.db")
+        _open_connection(created, create=True).close()
+        assert os.path.exists(created)
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_query_helpers_never_create_or_reconfigure():
+    """Watchdog lookups go through these; they must be pure reads."""
+    from aimfp.database.connection import _effect_query_all, _effect_query_one
+
+    tmp = tempfile.mkdtemp()
+    try:
+        missing = os.path.join(tmp, "project.db")
+        with pytest.raises(sqlite3.OperationalError):
+            _effect_query_one(missing, "SELECT 1")
+        with pytest.raises(sqlite3.OperationalError):
+            _effect_query_all(missing, "SELECT 1")
+        assert not os.path.exists(missing)
+
+        db_path = _make_db(tmp, journal="DELETE")
+        assert _effect_query_one(db_path, "SELECT COUNT(*) AS n FROM t") == {"n": 3}
+        assert len(_effect_query_all(db_path, "SELECT x FROM t")) == 3
+        assert _journal_byte(db_path) == _ROLLBACK
+    finally:
+        shutil.rmtree(tmp)
+
+
+def test_watchdog_event_with_db_missing_skips_and_creates_nothing():
+    """A source event during git's unlink/recreate of project.db: skip, never create."""
+    import time as _time
+
+    from aimfp.watchdog.watcher import _effect_create_event_callback
+    from aimfp.wrappers.filesystem_observer import EVENT_MODIFIED, FileEvent
+
+    tmp = tempfile.mkdtemp()
+    try:
+        src = os.path.join(tmp, "src")
+        os.makedirs(src)
+        db_path = os.path.join(tmp, "project.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT, is_reserved INTEGER)")
+        conn.commit()
+        conn.close()
+
+        on_event, _ = _effect_create_event_callback(
+            src, tmp, db_path, os.path.join(tmp, "reminders.json"),
+            None, frozenset(), frozenset(),
+        )
+        os.remove(db_path)  # git checkout: unlinked, not yet recreated
+
+        changed = os.path.join(src, "mod.py")
+        with open(changed, "w") as f:
+            f.write("def f():\n    return 1\n")
+        on_event(FileEvent(event_type=EVENT_MODIFIED, src_path=changed,
+                           is_directory=False, timestamp=_time.time()))
+
+        assert not os.path.exists(db_path)
+    finally:
+        shutil.rmtree(tmp)

@@ -40,7 +40,7 @@ def set_var(var_name: str, value: Any, var_type: Optional[str] = None) -> Result
     Returns:
         Result with success status
     """
-    conn = _open_connection(get_mcp_runtime_db_path())
+    conn = _open_connection(get_mcp_runtime_db_path(), create=True)
     try:
         if isinstance(value, (dict, list)):
             serialized_value = json.dumps(value)
@@ -78,7 +78,7 @@ def get_var(var_name: str) -> Result:
     Returns:
         Result with deserialized value in data field, or error
     """
-    conn = _open_connection(get_mcp_runtime_db_path())
+    conn = _open_connection(get_mcp_runtime_db_path(), create=True)
     try:
         row = conn.execute(
             "SELECT var_value, var_type FROM variables WHERE var_name=?",
@@ -116,7 +116,7 @@ def delete_var(var_name: str) -> Result:
     Returns:
         Result with success status
     """
-    conn = _open_connection(get_mcp_runtime_db_path())
+    conn = _open_connection(get_mcp_runtime_db_path(), create=True)
     try:
         cursor = conn.execute("DELETE FROM variables WHERE var_name=?", (var_name,))
         conn.commit()
@@ -170,7 +170,7 @@ def list_vars(var_type: Optional[str] = None) -> Result:
     Returns:
         Result with list of variable names in data field
     """
-    conn = _open_connection(get_mcp_runtime_db_path())
+    conn = _open_connection(get_mcp_runtime_db_path(), create=True)
     try:
         if var_type:
             rows = conn.execute(

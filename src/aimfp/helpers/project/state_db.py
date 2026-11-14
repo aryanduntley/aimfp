@@ -111,7 +111,7 @@ def create_state_database(source_directory: str) -> Result:
     try:
         os.makedirs(state_dir, exist_ok=True)
 
-        conn = _open_connection(db_path)
+        conn = _open_connection(db_path, create=True)
         try:
             conn.executescript(schema_sql)
         finally:

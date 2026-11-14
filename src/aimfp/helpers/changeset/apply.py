@@ -21,7 +21,6 @@ Model (decisions recorded in IMPLEMENTATION-PLAN.md §4):
 import json
 import os
 import re
-import shutil
 import sqlite3
 import tempfile
 from typing import Dict, List, Any, Optional, Tuple, Callable
@@ -43,6 +42,12 @@ from ._common import (
     _changeset_dir,
 )
 from .export import _collect_entities, _ENTITY_KINDS
+from .db_guard import (
+    _effect_backup_db,
+    _effect_db_snapshot,
+    _effect_restore_db,
+    snapshot_problems,
+)
 
 
 # Plain (non-relational) attribute -> column maps per kind.
@@ -583,10 +588,26 @@ def apply_state_changeset(
     entities = changeset.get("entities") or []
     references = changeset.get("references") or []
 
-    # Backup current main before mutating.
+    # Refuse to merge onto a main DB that is not a healthy project.db (e.g. the empty file
+    # git left behind in the 2026-11-13 incident): "no such table" + restore is too late.
+    main_problems = snapshot_problems(_effect_db_snapshot(db_path))
+    if main_problems:
+        return Result(success=False, error="main's project.db is not healthy, nothing was "
+                                           f"applied: {'; '.join(main_problems)}")
+
+    # Backup current main before mutating: SQLite backup API (includes -wal content; a raw
+    # file copy does not), verified before it is trusted.
     fd, backup_path = tempfile.mkstemp(suffix=".db", prefix="aimfp_main_backup_")
     os.close(fd)
-    shutil.copy2(db_path, backup_path)
+    try:
+        _effect_backup_db(db_path, backup_path)
+    except sqlite3.Error as e:
+        return Result(success=False, error=f"could not back up main's project.db, nothing was applied: {e}")
+    backup_problems = snapshot_problems(_effect_db_snapshot(backup_path))
+    if backup_problems:
+        return Result(success=False, error=f"backup of main's project.db failed verification, "
+                                           f"nothing was applied: {'; '.join(backup_problems)}",
+                      data={"backup_path": backup_path})
 
     # Base state for 3-way (may be absent → empty).
     base_path = _effect_extract_db_at_commit(project_root, base_commit) if base_commit else None
@@ -712,7 +733,13 @@ def apply_state_changeset(
     except Exception as e:
         conn.rollback()
         conn.close()
-        shutil.copy2(backup_path, db_path)  # restore
+        # Rollback already undid this transaction; restoring through SQLite (never a file
+        # copy over a WAL database) also covers anything committed in a savepoint path.
+        restore_note = ""
+        try:
+            _effect_restore_db(backup_path, db_path)
+        except sqlite3.Error as re_err:
+            restore_note = f" (restoring from backup FAILED: {re_err}; restore {backup_path} by hand)"
         if base_conn is not None:
             base_conn.close()
         if base_path:
@@ -720,6 +747,9 @@ def apply_state_changeset(
                 os.remove(base_path)
             except OSError:
                 pass
+        if restore_note:
+            return Result(success=False, error=f"Apply failed: {str(e)}{restore_note}",
+                          data={"backup_path": backup_path})
         return Result(success=False, error=f"Apply failed, restored from backup: {str(e)}",
                       data={"backup_path": backup_path})
     finally:

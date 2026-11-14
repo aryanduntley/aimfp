@@ -485,6 +485,7 @@ def _open_connection(
     timeout: float = DEFAULT_BUSY_TIMEOUT,
     readonly: bool = False,
     immutable: bool = False,
+    create: bool = False,
 ) -> sqlite3.Connection:
     """
     Effect: Open database connection with row factory and performance pragmas.
@@ -511,6 +512,18 @@ def _open_connection(
     database that has not been migrated yet, which must not rewrite the header
     of the thing it is only looking at.
 
+    A read-write open NEVER creates a missing database unless create=True: it
+    opens mode=rw, which raises sqlite3.OperationalError when the file is
+    absent. Plain sqlite3.connect() would create the file and the journal_mode
+    write would then stamp a 4096-byte, table-less WAL database there. That is
+    how merge_worker_branch emptied a live project.db (2026-11-13): git
+    unlinks and recreates the file during checkout/merge, a watchdog lookup
+    opened the path inside that window and created an empty database, and git
+    then failed with 'File exists', leaving the empty file behind. Only the
+    code that builds a database from its schema (aimfp_init,
+    create_state_database, user_directives init, the global mcp_runtime.db)
+    passes create=True.
+
     readonly=True DOES NOT make a WAL-mode database openable on a read-only
     filesystem. WAL is recorded in the file header, so SQLite demands the -shm
     sidecar before any pragma runs and the open fails outright; skipping the
@@ -533,6 +546,7 @@ def _open_connection(
         timeout: Busy timeout in seconds (see DEFAULT_BUSY_TIMEOUT)
         readonly: Open mode=ro and leave the database's journal mode alone
         immutable: Open mode=ro&immutable=1 — read-only AND promised unchanging
+        create: Read-write only. Create the file if missing (schema builders only)
 
     Returns:
         Open connection with sqlite3.Row row factory
@@ -544,7 +558,10 @@ def _open_connection(
             f"file:{quote(db_path)}?{flags}", uri=True, timeout=timeout
         )
     else:
-        conn = sqlite3.connect(db_path, timeout=timeout)
+        flags = "mode=rwc" if create else "mode=rw"
+        conn = sqlite3.connect(
+            f"file:{quote(db_path)}?{flags}", uri=True, timeout=timeout
+        )
 
     conn.row_factory = sqlite3.Row
     if not read_only:
@@ -626,7 +643,7 @@ def _open_mcp_runtime_connection() -> sqlite3.Connection:
     Creates the database if it does not exist.
     """
     db_path = get_mcp_runtime_db_path()
-    return _open_connection(db_path)
+    return _open_connection(db_path, create=True)
 
 
 
@@ -642,9 +659,11 @@ def _effect_query_one(
     """
     Effect: Execute a query and return the first row as a dict.
 
-    Connection opened and closed per call. Returns None if no rows.
+    Connection opened and closed per call, read-only: a lookup never writes
+    the journal-mode header and never creates a missing database (raises
+    sqlite3.OperationalError instead). Returns None if no rows.
     """
-    conn = _open_connection(db_path)
+    conn = _open_connection(db_path, readonly=True)
     try:
         cursor = conn.execute(sql, params)
         row = cursor.fetchone()
@@ -661,9 +680,9 @@ def _effect_query_all(
     """
     Effect: Execute a query and return all rows as a tuple of dicts.
 
-    Connection opened and closed per call.
+    Connection opened and closed per call, read-only (see _effect_query_one).
     """
-    conn = _open_connection(db_path)
+    conn = _open_connection(db_path, readonly=True)
     try:
         cursor = conn.execute(sql, params)
         return tuple(dict(row) for row in cursor.fetchall())

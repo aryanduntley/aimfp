@@ -6,6 +6,7 @@ to the analyzer and reminder modules. Handles debouncing and event routing.
 """
 
 import os
+import sqlite3
 import time
 import datetime
 from typing import Dict, Optional, Pattern, Tuple, Any
@@ -229,40 +230,47 @@ def _effect_create_event_callback(
             return
         debounce_dict[event.src_path] = now
 
-        # Route by event type
-        if event.event_type in (EVENT_MODIFIED, EVENT_CREATED):
-            _effect_process_file_event(
-                event, source_dir, project_root, project_db_path,
-                reminders_path, function_pattern, content_hashes,
-            )
-        elif event.event_type == EVENT_DELETED:
-            _effect_process_delete_event(
-                event, source_dir, project_root,
-                project_db_path, reminders_path,
-            )
-        elif event.event_type == EVENT_MOVED:
-            # Treat as delete + create
-            _effect_process_delete_event(
-                FileEvent(
-                    event_type=EVENT_DELETED,
-                    src_path=event.src_path,
-                    is_directory=event.is_directory,
-                    timestamp=event.timestamp,
-                ),
-                source_dir, project_root,
-                project_db_path, reminders_path,
-            )
-            if event.dest_path is not None:
+        # project.db can be briefly absent or mid-rewrite (git checkout/merge
+        # unlinks and recreates it). Lookups open it read-only and raise rather
+        # than create an empty database; an uncaught error here would kill the
+        # observer thread, so a DB that is not readable right now skips the event.
+        try:
+            # Route by event type
+            if event.event_type in (EVENT_MODIFIED, EVENT_CREATED):
                 _effect_process_file_event(
+                    event, source_dir, project_root, project_db_path,
+                    reminders_path, function_pattern, content_hashes,
+                )
+            elif event.event_type == EVENT_DELETED:
+                _effect_process_delete_event(
+                    event, source_dir, project_root,
+                    project_db_path, reminders_path,
+                )
+            elif event.event_type == EVENT_MOVED:
+                # Treat as delete + create
+                _effect_process_delete_event(
                     FileEvent(
-                        event_type=EVENT_CREATED,
-                        src_path=event.dest_path,
+                        event_type=EVENT_DELETED,
+                        src_path=event.src_path,
                         is_directory=event.is_directory,
                         timestamp=event.timestamp,
                     ),
-                    source_dir, project_root, project_db_path,
-                    reminders_path, function_pattern, content_hashes,
+                    source_dir, project_root,
+                    project_db_path, reminders_path,
                 )
+                if event.dest_path is not None:
+                    _effect_process_file_event(
+                        FileEvent(
+                            event_type=EVENT_CREATED,
+                            src_path=event.dest_path,
+                            is_directory=event.is_directory,
+                            timestamp=event.timestamp,
+                        ),
+                        source_dir, project_root, project_db_path,
+                        reminders_path, function_pattern, content_hashes,
+                    )
+        except sqlite3.Error:
+            return
 
     return (on_event, debounce_dict)
 

@@ -137,7 +137,7 @@ def init_user_directives_db() -> MutationResult:
         with open(schema_path, 'r') as f:
             schema_sql = f.read()
 
-        conn = _open_connection(db_path)
+        conn = _open_connection(db_path, create=True)
         try:
             conn.executescript(schema_sql)
             conn.commit()
