@@ -149,14 +149,14 @@ def _effect_full_entities(
 ) -> Optional["ExtractedEntities"]:
     """
     Effect: A source file's extracted entities when full-fidelity extraction
-    applies (Python, via ast), else None (unreadable, unparseable, or a
-    language AIMFP only pattern-matches).
+    applies (Python via ast, or a language reader's answer), else None
+    (unreadable, unparseable, or a language AIMFP only pattern-matches).
 
     Only full fidelity is trusted for checks against the code: name-only regex
     extraction misses forms like arrow functions and would warn falsely.
     """
     from ...watchdog.config import detect_language
-    from ..catalog.extract import extract_entities
+    from ..catalog.reader_run import _effect_read_languages, entities_of
 
     language = detect_language(file_path)
     if language is None:
@@ -166,7 +166,8 @@ def _effect_full_entities(
             source = f.read()
     except (OSError, UnicodeDecodeError):
         return None
-    entities = extract_entities(source, language)
+    root = project_root or get_cached_project_root()
+    entities = entities_of(file_path, source, _effect_read_languages(root, (file_path,)))
     return entities if entities.fidelity == 'full' else None
 
 
@@ -181,7 +182,7 @@ def _effect_defined_function_names(
     entities = _effect_full_entities(file_path, project_root)
     if entities is None:
         return None
-    return frozenset(fn.name for fn in entities.functions)
+    return frozenset(fn.name for fn in entities.functions) | entities.other_names
 
 
 def resolve_file_ref(
@@ -296,7 +297,7 @@ def function_signature_warnings(
     Returns:
         One warning per disagreeing function, in input order
     """
-    from ..catalog.extract import parameter_mismatches
+    from ..catalog.extract import function_parameter_mismatches
     from ..utils import decode_json_layers
 
     triples = tuple(entries)
@@ -306,7 +307,7 @@ def function_signature_warnings(
         "the code (update_function), or fix the signature."
         for file_id, name, params_json in triples
         if params_json is not None and name in defined.get(file_id, {})
-        for problems in (parameter_mismatches(decode_json_layers(params_json), defined[file_id][name].parameters),)
+        for problems in (function_parameter_mismatches(decode_json_layers(params_json), defined[file_id][name]),)
         if problems
     )
 
@@ -351,6 +352,20 @@ def record_source_hashes(
         if name in defined.get(file_id, {})
         and store_source_hash(conn, function_id, defined[file_id][name].body_hash)
     )
+
+
+def recorded_code_check(
+    project_root: Optional[str],
+    file_ids: Iterable[Optional[int]] = (),
+    function_ids: Iterable[int] = (),
+    type_ids: Iterable[int] = (),
+) -> Optional[Dict[str, Any]]:
+    """
+    Effect: What the code just recorded has that the tracking lacks
+    (helpers/audit/code_check.py): reported, never recorded. None when nothing.
+    """
+    from ..audit.code_check import check_recorded_code
+    return check_recorded_code(project_root or get_cached_project_root(), file_ids, function_ids, type_ids)
 
 
 def audit_completion_gate(project_root: str, table: str, item_id: int, status: Optional[str],

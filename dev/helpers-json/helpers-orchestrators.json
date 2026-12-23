@@ -668,6 +668,7 @@
         "AI should compare returned file/function lists against session work to identify untracked items.",
         "AI should review returned task/milestone state for any needed progress updates.",
         "MODULARITY REVIEW: data.structure_health lists gaps in themes/flows/modules. Fix the ones this session created (new files without flows or modules, new flows without themes, milestones without flows) before ending; report the rest to the user with counts. If a flow's description grew this session, check whether it should be split (oversized_flows).",
+        "[when:audit.not_checked] data.audit.not_checked lists changed files the audit could not check (language not read in full). Verify their tracking by reading them, and say so in the session summary.",
         "[when:audit.warnings] data.audit warnings (unconfirmed edges, stale descriptions, missing type links): review them in data.audit.report_path; mention any left unresolved in the session summary.",
         "[when:audit.blocking] SESSION AUDIT: data.audit found blocking tracking drift in this session's changed files (counts per category; full list in data.audit.report_path). Fix it before ending — apply_audit_fixes(report=<report_path>, apply=[...]) for interactions, stale rows, parameters and JSON; reconcile_paths for missing functions/types; update_function for incomplete prose — then report what remains to the user.",
         "AI should use returned watchdog reminders (if any) to address outstanding issues.",

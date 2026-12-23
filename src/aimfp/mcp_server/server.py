@@ -41,7 +41,7 @@ from .errors import (
 # ============================================================================
 
 SERVER_NAME: Final[str] = "aimfp"
-SERVER_VERSION: Final[str] = "1.71.0"
+SERVER_VERSION: Final[str] = "1.72.0"
 PROTOCOL_VERSION: Final[str] = "2025-06-18"
 
 
@@ -64,6 +64,9 @@ _READ_ONLY_SPECIAL: Final[frozenset] = frozenset({
     "file_has_changed",
 })
 
+# Their results already carry the watchdog's reminders.
+_WATCHDOG_TOOLS: Final[frozenset] = frozenset({"aimfp_run", "aimfp_end", "clear_watchdog"})
+
 _DESTRUCTIVE_SPECIAL: Final[frozenset] = frozenset({
     "execute_merge",
     "aimfp_end",
@@ -83,6 +86,9 @@ _cached_instructions: str = ""
 # reset by aimfp_run(is_new_session=true), which always sends in full.
 _compact_returns_enabled: bool = False
 _sent_return_statements: frozenset = frozenset()
+
+# Files whose tracking drift a tool result already mentioned (see _effect_drift_notice_for).
+_announced_drift: frozenset = frozenset()
 
 
 def set_compact_returns(enabled: bool) -> None:
@@ -225,6 +231,31 @@ def handle_initialize(request_id: Any,
     return build_jsonrpc_response(request_id, result)
 
 
+def with_notice(result: Dict[str, Any], notice: Optional[str]) -> Dict[str, Any]:
+    """Pure: A tool result with a notice as its own content block, so the result's own text stays as it was."""
+    return {**result, 'content': [*result['content'], build_text_content(notice)]} if notice else result
+
+
+def _effect_drift_notice_for(tool_name: str) -> Optional[str]:
+    """
+    Effect: The watchdog's line about tracking left behind the code, for this
+    tool result. Tools that return the watchdog's findings themselves count as
+    having said it. Never raises.
+    """
+    global _announced_drift
+    try:
+        from ..helpers.utils import get_cached_project_root
+        from ..watchdog.drift import _effect_drift_notice, _effect_drifted_files
+        root = get_cached_project_root()
+        if tool_name in _WATCHDOG_TOOLS:
+            _announced_drift = _effect_drifted_files(root)
+            return None
+        notice, _announced_drift = _effect_drift_notice(root, _announced_drift)
+        return notice
+    except Exception:
+        return None
+
+
 def handle_list_tools(request_id: Any) -> Dict[str, Any]:
     """Pure: Handle tools/list — return cached tool definitions."""
     return build_jsonrpc_response(request_id, {"tools": _cached_tool_dicts})
@@ -280,7 +311,7 @@ def handle_call_tool(request_id: Any,
         serialized = serialize_result(result)
     return build_jsonrpc_response(
         request_id,
-        build_tool_result(serialized, is_error=is_error_result(result)),
+        with_notice(build_tool_result(serialized, is_error=is_error_result(result)), _effect_drift_notice_for(name)),
     )
 
 

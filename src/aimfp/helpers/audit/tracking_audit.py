@@ -168,6 +168,7 @@ def session_audit(project_root: str) -> Dict[str, Any]:
             'blocking': list(result.blocking),
             'warnings': list(result.warnings),
             'report_path': result.report_path,
+            **({'not_checked': result.scope['not_checked']} if result.scope.get('not_checked') else {}),
         }
     except Exception as exc:
         return {'error': f"session audit could not run: {exc}"}

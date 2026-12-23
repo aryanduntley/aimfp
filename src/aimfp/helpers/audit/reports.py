@@ -58,6 +58,7 @@ CATEGORY_LEVELS: Dict[str, str] = {
     'reserved_files': 'block',
     'untracked_files': 'block',
     'missing_type_links': 'warn',
+    'empty_type_definitions': 'warn',
     'names_only_missing': 'warn',
     'files_without_functions': 'info',
     # descriptions
@@ -289,6 +290,8 @@ def finish_audit(
     Effect: Write the full report (unless write_report is False) and build the
     compact result: non-zero counts, a few samples per category, the
     block/warn verdict, and the tool's return statements gated against it.
+    clean needs both no blocking or warning findings and a scope that was
+    checked in full (no scope['not_checked']).
 
     Args:
         project_root: Project root
@@ -312,7 +315,7 @@ def finish_audit(
         'counts': counts,
         'blocking': blocking,
         'warnings': categories_at(counts, 'warn'),
-        'clean': not blocking and not categories_at(counts, 'warn'),
+        'clean': not blocking and not categories_at(counts, 'warn') and not scope.get('not_checked'),
         'report_path': report_path,
         'scope': scope,
     }

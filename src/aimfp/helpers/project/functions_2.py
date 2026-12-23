@@ -22,11 +22,12 @@ from typing import Optional, List, Tuple, Dict, Any
 
 # Import global utilities
 from ..utils import get_return_statements
+from ..shared.return_gates import gate_return_statements
 
 # Import update_file_timestamp from files_2
 from .files_2 import update_file_timestamp
 from .functions_1 import FunctionRecord, row_to_function_record, serialize_params, serialize_returns
-from ._common import _open_connection, _check_file_exists, _check_function_exists, _create_deletion_note, get_cached_project_root, _open_project_connection, record_source_hashes
+from ._common import _open_connection, _check_file_exists, _check_function_exists, _create_deletion_note, get_cached_project_root, _open_project_connection, record_source_hashes, recorded_code_check
 
 
 # ============================================================================
@@ -49,6 +50,7 @@ class UpdateResult:
     function_id: Optional[int] = None
     file_id: Optional[int] = None
     error: Optional[str] = None
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -58,6 +60,7 @@ class BatchUpdateResult:
     success: bool
     updated_count: Optional[int] = None
     error: Optional[str] = None
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -537,12 +540,15 @@ def update_function(
             )
 
         # Success - fetch return statements from core database
-        return_statements = get_return_statements("update_function")
+        code_check = recorded_code_check(project_root, (file_id,), (function_id,))
+        return_statements = gate_return_statements(
+            get_return_statements("update_function"), {'code_check': code_check})
 
         return UpdateResult(
             success=True,
             function_id=function_id,
             file_id=file_id,
+            code_check=code_check,
             return_statements=return_statements
         )
 
@@ -676,11 +682,14 @@ def update_functions_for_file(
             )
 
         # Success - fetch return statements from core database
-        return_statements = get_return_statements("update_functions_for_file")
+        code_check = recorded_code_check(project_root, (file_id,), tuple(f["function_id"] for f in functions))
+        return_statements = gate_return_statements(
+            get_return_statements("update_functions_for_file"), {'code_check': code_check})
 
         return BatchUpdateResult(
             success=True,
             updated_count=len(functions),
+            code_check=code_check,
             return_statements=return_statements
         )
 

@@ -13,7 +13,6 @@ from ..database.connection import _effect_query_one, _open_connection, get_proje
 from ..helpers.project.structure_health import collect_structure_health
 from ..wrappers.file_ops import _effect_read_file
 from .config import (
-    REMINDER_AUDIT_DRIFT,
     get_project_db_path,
     get_preferences_db_path,
     get_reminders_path,
@@ -23,20 +22,17 @@ from .config import (
     project_folder_ignore_patterns,
 )
 from .analyzers import (
-    _effect_file_audit_blocking,
     _effect_get_all_finalized_file_paths,
     _effect_get_all_known_file_paths,
-    build_audit_drift_reminders,
     reconcile_deleted_files,
     reconcile_unregistered_files,
 )
+from .drift import _effect_drifted_files, _effect_refresh_drift
 from .reminders import (
     _effect_append_reminders,
     _effect_read_reminders,
-    _effect_replace_file_reminders,
     _effect_replace_structure_reminders,
     build_structure_reminders,
-    reminder_files,
 )
 
 
@@ -159,16 +155,8 @@ def refresh_audit_drift_reminders(project_root: str) -> int:
 
     Returns the number of audit_drift reminders left.
     """
-    reminders_path = get_reminders_path(project_root)
-    paths = reminder_files(_effect_read_reminders(reminders_path), REMINDER_AUDIT_DRIFT)
-    for path in paths:
-        blocking = _effect_file_audit_blocking(project_root, path)
-        if blocking is not None:
-            _effect_replace_file_reminders(
-                reminders_path, REMINDER_AUDIT_DRIFT, path,
-                build_audit_drift_reminders(path, blocking),
-            )
-    return len(reminder_files(_effect_read_reminders(reminders_path), REMINDER_AUDIT_DRIFT))
+    _effect_refresh_drift(project_root, get_reminders_path(project_root), sorted(_effect_drifted_files(project_root)))
+    return len(_effect_drifted_files(project_root))
 
 
 # ============================================================================

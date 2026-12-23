@@ -17,8 +17,8 @@ Scope selectors (combined as a union; none at all means the whole project):
 - task_id (+ task_type): files linked to a task, subtask or sidequest
 - module_path: a project-relative subtree
 
-Fidelity is per file and honest: 'full' (Python, via ast) supports every
-check; 'names_only' (regex patterns from watchdog/config.py) supports only
+Fidelity is per file and honest: 'full' (Python via ast, or a file a language
+reader described) supports every check; 'names_only' (regex patterns from watchdog/config.py) supports only
 low-confidence "missing function" findings; 'none' supports nothing and is
 listed so the AI can verify by reading. 'missing' marks a tracked file gone
 from disk.
@@ -28,16 +28,20 @@ import ast
 import os
 import sqlite3
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from ..utils import get_user_preferences_db_path, _open_project_connection
 from ...watchdog.config import build_exclusion_sets, detect_language, should_exclude
 from ...watchdog.reconciliation import _read_user_exclusions, _read_watchdogignore
-from ..catalog.extract import ExtractedEntities, extract_entities
+from ..catalog.extract import ExtractedEntities
+from ..catalog.reader_format import ReadFile, unprovided_checks
+from ..catalog.reader_run import LanguageReads, _effect_read_languages, entities_of
 from ..catalog.scan import _effect_read_source, _effect_walk_source_files, resolve_scan_root
 from ..catalog.reconcile import normalize_reconcile_path
-from ..catalog.callgraph import TrackedIndex, _effect_parse_python_files
+from ..catalog.callgraph import (
+    TrackedIndex, _effect_parse_python_files, extract_import_bindings, module_suffix_index,
+)
 from ..project.task_files import WorkItemRef, query_task_file_rows
 
 
@@ -47,6 +51,10 @@ TASK_TYPE_TABLES: Dict[str, str] = {
     'subtask': 'subtasks', 'subtasks': 'subtasks',
     'sidequest': 'sidequests', 'sidequests': 'sidequests',
 }
+
+# How many imports away a check that needs no whole graph follows a name (a call
+# through a package that re-exports is two).
+IMPORT_DEPTH = 2
 
 # Larger files (data dumps, lockfiles) are not read for repo-wide vocabulary.
 REPO_TEXT_LIMIT = 512 * 1024
@@ -97,23 +105,34 @@ class DbSnapshot:
 
 @dataclass(frozen=True)
 class FileFacts:
-    """What the source says about one in-scope file."""
+    """
+    What the source says about one in-scope file.
+
+    unprovided: checks a language reader supplies no input for.
+    reader_problem: why no reader's answer is available (None for Python).
+    """
     path: str
     file_id: Optional[int]
     language: Optional[str]
     fidelity: str
     entities: ExtractedEntities = field(default_factory=ExtractedEntities)
     parse_error: Optional[str] = None
+    unprovided: Tuple[str, ...] = ()
+    reader_problem: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class CodeIndex:
-    """One audit's complete view of database and code."""
+    """
+    One audit's complete view of database and code. trees holds the parsed
+    Python files; reads what language readers said, by path.
+    """
     project_root: str
     scope: AuditScope
     snapshot: DbSnapshot
     files: Tuple[FileFacts, ...]
     trees: Dict[str, ast.Module]
+    reads: Dict[str, ReadFile] = field(default_factory=dict)
 
 
 # ============================================================================
@@ -185,6 +204,26 @@ def tracked_index_from_snapshot(snapshot: DbSnapshot) -> TrackedIndex:
     return (by_file, by_name, id_to_path, tuple(paths.values()))
 
 
+def imported_paths(
+    bindings: Dict[str, str],
+    modules: Dict[str, Tuple[str, ...]],
+    known: FrozenSet[str],
+) -> FrozenSet[str]:
+    """
+    Pure: Tracked files a file's imports can mean: the module each binding names
+    and the submodule of that name (`from package import module`).
+
+    Args:
+        bindings: extract_import_bindings of the file
+        modules: module_suffix_index of the tracked files
+        known: Every tracked path
+    """
+    prefixes = {p for name, module in bindings.items() for p in (module, os.path.join(module, name))}
+    exact = {path for p in prefixes for path in (p + '.py', os.path.join(p, '__init__.py')) if path in known}
+    by_suffix = {modules[p][0] for p in prefixes if len(modules.get(p, ())) == 1}
+    return frozenset(exact | by_suffix)
+
+
 def classify_scope_paths(
     candidates: Tuple[str, ...],
     explicit: FrozenSet[str],
@@ -224,31 +263,68 @@ def file_facts_from_source(
     path: str,
     file_id: Optional[int],
     source: Optional[str],
+    reads: LanguageReads = LanguageReads(),
 ) -> FileFacts:
     """
-    Pure: Facts for one file from its text (None when it is gone or unreadable).
+    Pure: Facts for one file from its text (None when it is gone or unreadable)
+    or, when a language reader described it, from that.
 
     Nested functions are dropped: AIMFP tracks module-level functions.
     """
     language = detect_language(path)
     if source is None:
         return FileFacts(path=path, file_id=file_id, language=language, fidelity='missing')
-    entities = extract_entities(source, language)
-    top_level = ExtractedEntities(
-        functions=tuple(fn for fn in entities.functions if not fn.is_nested),
-        types=entities.types,
-        module_docstring=entities.module_docstring,
-        fidelity=entities.fidelity,
-        parse_error=entities.parse_error,
-    )
+    entities = entities_of(path, source, reads)
+    top_level = replace(entities, functions=tuple(fn for fn in entities.functions if not fn.is_nested))
     return FileFacts(
         path=path, file_id=file_id, language=language,
         fidelity=entities.fidelity, entities=top_level, parse_error=entities.parse_error,
+        unprovided=unprovided_checks(reads.files[path]) if path in reads.files else (),
+        reader_problem=reads.problems.get(path),
+    )
+
+
+def coverage_gap(facts: FileFacts) -> Optional[Tuple[str, str]]:
+    """
+    Pure: (what was checked, why no more) for a file the audit could not fully
+    check, or None when it could. Untracked files are not a coverage gap: they
+    are reported as untracked_files.
+    """
+    if facts.file_id is None or facts.fidelity == 'missing':
+        return None
+    if facts.fidelity == 'full':
+        return (('all but ' + ', '.join(facts.unprovided), "the language's reader does not supply them")
+                if facts.unprovided else None)
+    if facts.fidelity == 'names_only':
+        return ('function names only, by pattern (some forms are missed)',
+                facts.reader_problem or 'no reader is set up for this language')
+    return ('nothing', facts.parse_error or 'the file could not be read')
+
+
+def not_checked_summary(index: CodeIndex) -> Tuple[Dict[str, Any], ...]:
+    """
+    Pure: The in-scope files an audit could not fully check, one entry per
+    language and reason: {language, files, checked, reason}. While this is not
+    empty an audit without findings does not mean the tracking is right.
+    """
+    groups: Dict[Tuple[str, str, str], int] = {}
+    for facts in index.files:
+        gap = coverage_gap(facts)
+        if gap is not None:
+            key = (facts.language or 'unknown', *gap)
+            groups[key] = groups.get(key, 0) + 1
+    return tuple(
+        {'language': language, 'files': count, 'checked': checked, 'reason': reason}
+        for (language, checked, reason), count in sorted(groups.items())
     )
 
 
 def scope_summary(index: CodeIndex) -> Dict[str, Any]:
-    """Pure: The scope block of an audit result: what was covered, at what fidelity."""
+    """
+    Pure: The scope block of an audit result: what was covered, at what
+    fidelity, and (not_checked, only when there is any) what was not.
+    """
+    not_checked = not_checked_summary(index)
     fidelity: Dict[str, int] = {}
     for facts in index.files:
         fidelity[facts.fidelity] = fidelity.get(facts.fidelity, 0) + 1
@@ -260,6 +336,7 @@ def scope_summary(index: CodeIndex) -> Dict[str, Any]:
         'skipped': len(index.scope.skipped),
         'schema_1_15': index.snapshot.has_source_hash and index.snapshot.has_is_indirect,
         'schema_1_16': index.snapshot.has_exemptions,
+        **({'not_checked': list(not_checked)} if not_checked else {}),
     }
 
 
@@ -482,13 +559,43 @@ def resolve_scope(
     )
 
 
+def _effect_parse_imports(
+    project_root: str,
+    paths: Tuple[str, ...],
+    tracked: Tuple[str, ...],
+    depth: int = IMPORT_DEPTH,
+) -> Dict[str, ast.Module]:
+    """Effect: Parsed Python files among `paths`, and the tracked ones they import, up to `depth` imports away."""
+    modules, known = module_suffix_index(tracked), frozenset(tracked)
+    trees: Dict[str, ast.Module] = {}
+    wanted = paths
+    for _ in range(depth + 1):
+        found = _effect_parse_python_files(project_root, tuple(p for p in wanted if p not in trees))
+        if not found:
+            break
+        trees.update(found)
+        wanted = tuple({target for path, tree in found.items()
+                        for target in imported_paths(extract_import_bindings(tree, path), modules, known)})
+    return trees
+
+
 def build_code_index(
     project_root: str,
     request: ScopeRequest,
+    whole_graph: bool = True,
 ) -> Tuple[Optional[CodeIndex], Optional[str]]:
     """
-    Effect: Read the database once and the in-scope sources once, and parse
-    every tracked Python file for call resolution.
+    Effect: Read the database once and the in-scope sources once, run the
+    language readers those need, and parse every tracked Python file for call
+    resolution.
+
+    Args:
+        project_root: Absolute project root
+        request: What to cover
+        whole_graph: False parses only what the in-scope files import, a few
+            steps deep: much faster on a large project, but a call through a
+            longer re-export chain stays unresolved. For checks that only add
+            findings, never for ones that call an edge stale.
 
     Returns:
         (index, None) or (None, error)
@@ -503,11 +610,13 @@ def build_code_index(
         return (None, error)
 
     id_by_path = {row['path']: row['id'] for row in snapshot.files}
+    reads = _effect_read_languages(project_root, scope.paths)
     files = tuple(
         file_facts_from_source(path, id_by_path.get(path),
-                               _effect_read_source(os.path.join(project_root, path)))
+                               _effect_read_source(os.path.join(project_root, path)), reads)
         for path in scope.paths
     )
-    trees = _effect_parse_python_files(project_root, tuple(id_by_path))
+    trees = (_effect_parse_python_files(project_root, tuple(id_by_path)) if whole_graph
+             else _effect_parse_imports(project_root, scope.paths, tuple(id_by_path)))
     return (CodeIndex(project_root=project_root, scope=scope, snapshot=snapshot,
-                      files=files, trees=trees), None)
+                      files=files, trees=trees, reads=reads.files), None)

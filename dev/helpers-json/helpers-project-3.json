@@ -274,7 +274,9 @@
       "return_statements": [
         "[when:warnings] NAME CHECK warnings: a finalized name is not defined in its file's source. Rename the tracked function (update_function) or the code so they match.",
         "[when:warnings] PARAM CHECK warnings: recorded parameters disagree with the signature (names, order, required vs default). Fix with update_function(parameters=...) or apply_audit_fixes(refresh_signature_function_ids=[...]); task completion blocks on it.",
-        "Next: record its calls to other tracked functions (add_interactions) and the tracked types it takes or returns (add_types_functions: returns only → factory, in and out → transformer, → bool/Result → validator, params only → accessor). Shortcut: audit_tracking(paths=[<file>]) → apply_audit_fixes(apply=['missing_interactions','missing_type_links']). Task completion blocks on missing edges."
+        "[when:code_check.missing_interactions] code_check.missing_interactions: calls the code makes that are not recorded, as rows for add_interactions. Record each one that is right; nothing was recorded for you.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion.",
+        "[when:code_check.not_checked] This code could not be compared with its tracking: record its calls to tracked functions (add_interactions) and its tracked types (add_types_functions: returns only → factory, in and out → transformer, → bool/Result → validator, params only → accessor) by reading it. A language reader does this check for you: get_supportive_context(variant='readers')."
       ],
       "target_database": "project",
       "used_by_directives": [
@@ -381,7 +383,9 @@
       "return_statements": [
         "[when:warnings] NAME CHECK warnings: a finalized name is not defined in its file's source. Rename the tracked function (update_function) or the code so they match.",
         "[when:warnings] PARAM CHECK warnings: recorded parameters disagree with a signature (names, order, required vs default). Fix with update_function(s) or apply_audit_fixes(refresh_signature_function_ids=[...]); task completion blocks on it.",
-        "Next: for EVERY function, record its calls to other tracked functions (add_interactions) and the tracked types it takes or returns (add_types_functions: returns only → factory, in and out → transformer, → bool/Result → validator, params only → accessor). Shortcut: audit_tracking(paths=[<file>]) → apply_audit_fixes(apply=['missing_interactions','missing_type_links']). Task completion blocks on missing edges."
+        "[when:code_check.missing_interactions] code_check.missing_interactions: calls the code makes that are not recorded, as rows for add_interactions. Record each one that is right; nothing was recorded for you.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion.",
+        "[when:code_check.not_checked] This code could not be compared with its tracking: record its calls to tracked functions (add_interactions) and its tracked types (add_types_functions: returns only → factory, in and out → transformer, → bool/Result → validator, params only → accessor) by reading it. A language reader does this check for you: get_supportive_context(variant='readers')."
       ],
       "target_database": "project",
       "used_by_directives": [],
@@ -620,7 +624,9 @@
       "return_statements": [
         "Ensure name, parameter, or return changes are updated in all function calls",
         "If name changed, verify _id_xxx suffix is retained",
-        "If the signature or body changed: audit_tracking(paths=['<file>']) checks the file's parameters, interactions and descriptions in one call; apply_audit_fixes repairs the mechanical part. Writing purpose/parameters/returns records the current code hash, so this description now counts as current."
+        "Writing purpose/parameters/returns records the current code hash, so the description now counts as current.",
+        "[when:code_check.missing_interactions] code_check.missing_interactions: calls the code makes that are not recorded, as rows for add_interactions. Record each one that is right; nothing was recorded for you.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion."
       ],
       "target_database": "project",
       "used_by_directives": [
@@ -725,7 +731,9 @@
       "return_statements": [
         "If any names changed, verify _id_xxx suffix is retained for each",
         "Ensure any parameter or return changes are updated in all function calls",
-        "If signatures or bodies changed: audit_tracking(file_ids=[<file_id>]) checks the file's parameters, interactions and descriptions in one call; apply_audit_fixes repairs the mechanical part. Entries that rewrote purpose/parameters/returns record the current code hash."
+        "Writing purpose/parameters/returns records the current code hash, so the description now counts as current.",
+        "[when:code_check.missing_interactions] code_check.missing_interactions: calls the code makes that are not recorded, as rows for add_interactions. Record each one that is right; nothing was recorded for you.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion."
       ],
       "target_database": "project",
       "used_by_directives": [

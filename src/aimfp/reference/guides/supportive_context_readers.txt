@@ -1,0 +1,44 @@
+LANGUAGE READERS — on demand (get_supportive_context(variant='readers'))
+
+AIMFP reads Python in full itself. For another language it sees function names only,
+so audits, finalize checks and reconcile cannot check it, and say so in
+scope.not_checked. A reader closes that: a command in the project that prints what
+its code contains. AIMFP does all comparing.
+
+SET UP
+1. The project needs a reader script (write one with the user; the language's own parser
+   does the work: @babel/parser or typescript for TS, syn for Rust, go/parser for Go).
+2. add_user_setting / update_user_setting('language_readers',
+     '[{"extensions": [".ts", ".tsx"], "command": ["node", "scripts/aimfp/read.ts"]}]')
+   command is a list, never a shell string; it runs from the project root.
+3. The USER runs `aimfp readers approve` in their own terminal. You cannot: approval
+   decides that this project's code may run on their computer. It is kept outside the
+   project and covers that exact command in that folder; changing either asks again.
+4. audit_tracking(): scope.not_checked names whatever still is not covered, and why.
+
+OUTPUT — one JSON object on stdout, exit 0, within 60 s, always for the whole project
+{"format": 1, "language": "typescript", "files": [
+  {"path": "src/a.ts", "error": null,
+   "declarations": [
+     {"name": "total", "line": 3, "kind": "function", "exported": true, "nested": false,
+      "parameters": [{"name": "order", "fields": [], "type": "Order", "required": true}],
+      "returns": "number", "description": "", "bodyHash": "9f2c...",
+      "uses": [{"path": "src/b.ts", "name": "price", "how": "call"}],
+      "types": [{"path": "src/b.ts", "name": "Order", "where": ["parameters"]}]}],
+   "types": [{"name": "Order", "line": 1, "exported": true, "description": "",
+              "definition": {"id": "string"}}]}]}
+
+- path: relative to the project root, '/' separators.
+- error: set it when a file cannot be read; nothing is then concluded about it.
+- declarations: ALL of them, private too (exported false). kind: function; wrapped (a
+  function inside a call: memo(...), handler(...); its parameters are not compared); value.
+- parameters: name null when taken apart in place ({ a, b }), with the names in fields.
+- uses / types: path is the file that DEFINES the name; follow re-exports to the end. Only
+  names of this project. how: call, or borrow (passed on or read). where: parameters,
+  returns, body. What a nested declaration uses is listed on the function around it too.
+- returns: null when the source does not write one.
+- bodyHash: changes with the code; not with comments, layout, or the function's own name.
+- provides (optional): list what is supplied when it is less than everything, from
+  ["parameters", "types", "type_links", "uses", "hashes"]. NEVER print empty uses for a
+  reader that cannot resolve them: every tracked edge would look stale. Leave "uses" out
+  of provides instead.

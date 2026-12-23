@@ -167,30 +167,30 @@
         {
           "name": "definition_json",
           "type": "object",
-          "required": true,
+          "required": false,
           "default": null,
-          "description": "ADT definition"
+          "description": "ADT definition (omit to keep the stored value)"
         },
         {
           "name": "description",
           "type": "string",
           "required": false,
           "default": null,
-          "description": "Type description"
+          "description": "Type description (omit to keep the stored value)"
         },
         {
           "name": "links",
           "type": "object",
           "required": false,
           "default": null,
-          "description": "Links to related functions"
+          "description": "Links to related functions (omit to keep the stored value)"
         },
         {
           "name": "file_id",
           "type": "integer",
           "required": false,
           "default": null,
-          "description": "File ID where type is defined"
+          "description": "File ID where type is defined (omit to keep the stored value)"
         },
         {
           "name": "skip_id_naming",
@@ -200,17 +200,19 @@
           "description": "If true, skip _id_XX pattern validation (for types where ID naming was skipped during reservation)"
         }
       ],
-      "purpose": "Finalize reserved type after creation",
+      "purpose": "Finalize reserved type after creation. Fields not sent keep their stored value; an empty definition or missing description is refused.",
       "error_handling": "",
       "is_tool": true,
       "is_sub_helper": false,
       "return_statements": [
-        "Next: link the functions that create, take or return this type (add_types_functions), or audit_tracking(paths=[<file>]) → apply_audit_fixes(apply=['missing_type_links'])."
+        "[when:code_check.not_in_source] code_check.not_in_source: a recorded type name its file does not define. Rename the tracked type (update_type) or the code so they match.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion.",
+        "[when:code_check.not_checked] This code could not be compared with its tracking: link the functions that create, take or return the type yourself (add_types_functions)."
       ],
       "implementation_notes": [
         "Returns: {success: true, type_id: int, file_id: int}",
         "Sets is_reserved=0 in types table",
-        "Calls update_file_timestamp(file_id) automatically",
+        "Calls update_file_timestamp automatically for the type's file (sent or stored file_id)",
         "Definition_json stores ADT structure for FP analysis",
         "Name validation: must contain '_id_{type_id}' pattern UNLESS skip_id_naming=true"
       ],
@@ -243,7 +245,7 @@
           "type": "array",
           "required": true,
           "default": null,
-          "description": "Array of type objects [{type_id, name, definition_json, description, links, file_id, skip_id_naming?}, ...]",
+          "description": "Array of type objects [{type_id, name, definition_json, description, links, file_id, skip_id_naming?}, ...]. Only type_id and name are required; a field not sent keeps its stored value.",
           "items": {
             "type": "object",
             "properties": {
@@ -283,12 +285,14 @@
           }
         }
       ],
-      "purpose": "Finalize multiple reserved types",
+      "purpose": "Finalize multiple reserved types. Fields not sent keep their stored value; an empty definition or missing description refuses the whole batch.",
       "error_handling": "",
       "is_tool": true,
       "is_sub_helper": false,
       "return_statements": [
-        "Next: link the functions that create, take or return these types (add_types_functions), or audit_tracking(paths=[<file>]) → apply_audit_fixes(apply=['missing_type_links'])."
+        "[when:code_check.not_in_source] code_check.not_in_source: a recorded type name its file does not define. Rename the tracked type (update_type) or the code so they match.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion.",
+        "[when:code_check.not_checked] This code could not be compared with its tracking: link the functions that create, take or return the type yourself (add_types_functions)."
       ],
       "implementation_notes": [
         "Returns: {success: true, finalized_ids: [int, ...]}",
@@ -346,7 +350,9 @@
       "is_sub_helper": false,
       "return_statements": [
         "Ensure name or definition changes are updated throughout codebase",
-        "If name changed, verify _id_xxx suffix is retained"
+        "If name changed, verify _id_xxx suffix is retained",
+        "[when:code_check.not_in_source] code_check.not_in_source: a recorded type name its file does not define. Rename the tracked type (update_type) or the code so they match.",
+        "[when:code_check.missing_type_links] code_check.missing_type_links: tracked types the signatures name with no link. Record those that are right with add_types_functions([[type_id, function_id, role], ...]); role is a suggestion."
       ],
       "implementation_notes": [
         "Returns: {success: true, type_id: int, file_id: int}",

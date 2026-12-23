@@ -5,6 +5,7 @@ Tracking data integrity (task 35; svamanas small-model feedback items 1-4).
 - add_interaction(s) / add_types_functions skip already-tracked links and report it
 - finalize_file(s) refuse '.', directories and paths leaving the project
 - finalize_function(s) warn (never refuse) when the name is not in the source
+- finalize_type(s) keep the stored value of every field that is not sent (task 77)
 """
 import json
 import os
@@ -21,6 +22,12 @@ from aimfp.helpers.project.functions_1 import (
     reserve_function,
 )
 from aimfp.helpers.project.interactions import add_interaction, add_interactions
+from aimfp.helpers.project.types_1 import (
+    finalize_type,
+    finalize_types,
+    reserve_type,
+    reserve_types,
+)
 from aimfp.helpers.project.types_2 import add_types_functions
 
 SCHEMA_PATH = os.path.join(
@@ -274,3 +281,89 @@ class TestFinalizeFunctionName:
         ], project_root=root)
         assert r.success, r.error
         assert len(r.warnings) == 1 and "'shout'" in r.warnings[0]
+
+
+# ============================================================================
+# 5. finalize_type(s) never erase
+# ============================================================================
+
+def _finalize_one(root, type_id, name, **fields):
+    return finalize_type(type_id=type_id, name=name, skip_id_naming=True,
+                         project_root=root, **fields)
+
+
+def _finalize_batch(root, type_id, name, **fields):
+    return finalize_types([{"type_id": type_id, "name": name, "skip_id_naming": True, **fields}],
+                          project_root=root)
+
+
+@pytest.mark.parametrize("finalize", [_finalize_one, _finalize_batch])
+class TestFinalizeTypeNoClobber:
+    DEFINITION = {"kind": "product", "fields": ["amount", "currency"]}
+    LINKS = {"wraps": "Decimal"}
+
+    def _reserve(self, root, **overrides):
+        file_id = _catalog_file(root, "src/money.py")
+        fields = {"definition_json": self.DEFINITION, "description": "Amount + currency",
+                  "links": self.LINKS, "file_id": file_id, **overrides}
+        r = reserve_type(name="Money", skip_id_naming=True, project_root=root, **fields)
+        assert r.success, r.error
+        return file_id, r.id
+
+    def _stored(self, root, type_id):
+        definition, description, links, file_id, reserved = _row(
+            root, "SELECT definition_json, description, links, file_id, is_reserved "
+                  "FROM types WHERE id = ?", (type_id,))
+        return (json.loads(definition), description, links and json.loads(links),
+                file_id, bool(reserved))
+
+    def test_id_and_name_only_loses_nothing(self, root, finalize):
+        file_id, type_id = self._reserve(root)
+        r = finalize(root, type_id, "Money")
+        assert r.success, r.error
+        assert self._stored(root, type_id) == (
+            self.DEFINITION, "Amount + currency", self.LINKS, file_id, False)
+
+    def test_sent_fields_still_overwrite(self, root, finalize):
+        _, type_id = self._reserve(root)
+        other = _catalog_file(root, "src/other.py")
+        r = finalize(root, type_id, "Money", definition_json={"kind": "sum"},
+                     description="new", links={"a": "b"}, file_id=other)
+        assert r.success, r.error
+        assert self._stored(root, type_id) == ({"kind": "sum"}, "new", {"a": "b"}, other, False)
+
+    def test_stored_file_timestamp_is_updated(self, root, finalize):
+        file_id, type_id = self._reserve(root)
+        conn = sqlite3.connect(os.path.join(root, ".aimfp-project", "project.db"))
+        conn.execute("DROP TRIGGER IF EXISTS update_files_timestamp")
+        conn.execute("UPDATE files SET updated_at = '2000-01-01 00:00:00' WHERE id = ?", (file_id,))
+        conn.commit()
+        conn.close()
+        assert finalize(root, type_id, "Money").success
+        assert _row(root, "SELECT updated_at FROM files WHERE id = ?",
+                    (file_id,))[0] > "2000-01-01 00:00:00"
+
+    def test_empty_stored_definition_is_refused(self, root, finalize):
+        _, type_id = self._reserve(root, definition_json={})
+        r = finalize(root, type_id, "Money")
+        assert not r.success and "definition_json" in r.error
+        assert self._stored(root, type_id)[-1] is True
+
+        assert finalize(root, type_id, "Money", definition_json=self.DEFINITION).success
+
+    def test_sending_an_empty_definition_is_refused(self, root, finalize):
+        _, type_id = self._reserve(root)
+        r = finalize(root, type_id, "Money", definition_json={})
+        assert not r.success and "definition_json" in r.error
+        assert self._stored(root, type_id)[0] == self.DEFINITION
+
+
+def test_finalize_types_refusal_leaves_the_whole_batch_reserved(root):
+    ids = reserve_types([
+        {"name": "Good", "definition_json": {"kind": "sum"}, "description": "d", "skip_id_naming": True},
+        {"name": "Empty", "description": "d", "skip_id_naming": True},
+    ], project_root=root).ids
+    r = finalize_types([{"type_id": i, "name": n, "skip_id_naming": True}
+                        for i, n in zip(ids, ("Good", "Empty"))], project_root=root)
+    assert not r.success and "'Empty'" in r.error
+    assert _row(root, "SELECT COUNT(*) FROM types WHERE is_reserved = 1") == (2,)

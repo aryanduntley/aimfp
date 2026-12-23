@@ -7,9 +7,10 @@ to the analyzer and reminder modules. Handles debouncing and event routing.
 
 import os
 import sqlite3
+import threading
 import time
 import datetime
-from typing import Dict, Optional, Pattern, Tuple, Any
+from typing import Callable, Dict, Final, Iterable, Optional, Pattern, Set, Tuple, Any
 
 from ..wrappers.filesystem_observer import (
     FileEvent,
@@ -26,21 +27,24 @@ from .config import (
     get_relative_path,
     detect_language,
     DEBOUNCE_SECONDS,
-    REMINDER_AUDIT_DRIFT,
 )
 from .analyzers import (
-    build_audit_drift_reminders,
     content_digest,
     generate_file_reminders,
     generate_delete_reminders,
-    _effect_file_audit_blocking,
     _effect_get_all_known_file_paths,
     _effect_get_file_by_path,
     _effect_is_file_reserved,
     _effect_get_finalized_functions,
     _effect_update_file_timestamp,
 )
-from .reminders import _effect_append_reminders, _effect_replace_file_reminders
+from .drift import _effect_can_check, _effect_refresh_drift
+from .reminders import _effect_append_reminders
+
+
+# A language reader reads the whole project, so files it covers are checked
+# together once no save has come for this long.
+QUIET_SECONDS: Final[float] = 3.0
 
 
 # ============================================================================
@@ -81,6 +85,7 @@ def _effect_process_file_event(
     reminders_path: str,
     function_pattern: Optional[Pattern[str]],
     content_hashes: Optional[Dict[str, str]] = None,
+    check_later: Optional[Callable[[str], None]] = None,
 ) -> None:
     """
     Effect: Process a file modified/created event.
@@ -88,9 +93,13 @@ def _effect_process_file_event(
     1. Skip a byte-identical rewrite (content_hashes: path -> last seen digest)
     2. Check DB registration
     3. Sync timestamp if stale
-    4. Run function diff (regex) for non-Python files; audit Python files at
-       full fidelity and keep ONE audit_drift reminder per file
+    4. Compare the file with its tracking in full where that is possible
+       (Python, or an approved language reader) and keep ONE audit_drift
+       reminder per file; other files get the regex function diff
     5. Write reminders
+
+    check_later takes the path of a file only a language reader can compare;
+    without it such a file is compared at once.
     """
     relative_path = get_relative_path(event.src_path, project_root)
 
@@ -116,8 +125,8 @@ def _effect_process_file_event(
             return
         content_hashes[relative_path] = digest
 
-    # Tracked Python files get the full-fidelity audit instead of the regex diff
-    audit_python = db_file_row is not None and detect_language(relative_path) == 'python'
+    # Files that can be compared in full are audited instead of the regex diff
+    audited = db_file_row is not None and _effect_can_check(project_root, relative_path)
 
     # Get finalized functions if file is registered
     db_functions: Tuple[Dict[str, Any], ...] = ()
@@ -132,7 +141,7 @@ def _effect_process_file_event(
         file_content=file_content,
         db_file_row=db_file_row,
         db_functions=db_functions,
-        function_pattern=None if audit_python else function_pattern,
+        function_pattern=None if audited else function_pattern,
         file_mtime=file_mtime,
     )
 
@@ -152,13 +161,38 @@ def _effect_process_file_event(
         _effect_append_reminders(reminders_path, reminders)
 
     # Re-audit the file; its audit_drift reminder is replaced (or cleared when clean)
-    if audit_python:
-        blocking = _effect_file_audit_blocking(project_root, relative_path)
-        if blocking is not None:
-            _effect_replace_file_reminders(
-                reminders_path, REMINDER_AUDIT_DRIFT, relative_path,
-                build_audit_drift_reminders(relative_path, blocking),
-            )
+    if audited and check_later is not None and detect_language(relative_path) != 'python':
+        check_later(relative_path)
+    elif audited:
+        _effect_refresh_drift(project_root, reminders_path, (relative_path,))
+
+
+def _effect_quiet_batch(check: Callable[[Iterable[str]], None], quiet: float = QUIET_SECONDS) -> Callable[[str], None]:
+    """
+    Effect: A function that collects paths and hands them to `check` together,
+    on a timer thread, once none has been added for `quiet` seconds.
+    """
+    guard = threading.Lock()
+    waiting: Set[str] = set()
+    timers: Dict[str, threading.Timer] = {}
+
+    def flush() -> None:
+        with guard:
+            batch = tuple(sorted(waiting))
+            waiting.clear()
+        if batch:
+            check(batch)
+
+    def add(path: str) -> None:
+        with guard:
+            waiting.add(path)
+            if 'next' in timers:
+                timers['next'].cancel()
+            timers['next'] = threading.Timer(quiet, flush)
+            timers['next'].daemon = True
+            timers['next'].start()
+
+    return add
 
 
 def _effect_seed_content_hashes(project_root: str, project_db_path: str) -> Dict[str, str]:
@@ -214,8 +248,20 @@ def _effect_create_event_callback(
     """
     debounce_dict: Dict[str, float] = {}
     content_hashes: Dict[str, str] = _effect_seed_content_hashes(project_root, project_db_path)
+    # Events come on the observer's thread and batches on a timer's; both rewrite reminders.json
+    writing = threading.Lock()
+
+    def check_batch(paths: Iterable[str]) -> None:
+        with writing:
+            _effect_refresh_drift(project_root, reminders_path, paths)
+
+    check_later = _effect_quiet_batch(check_batch)
 
     def on_event(event: FileEvent) -> None:
+        with writing:
+            handle(event)
+
+    def handle(event: FileEvent) -> None:
         # Exclusion check — pass the project-relative path so .watchdogignore
         # patterns anchor to the project root.
         relative_path = get_relative_path(event.src_path, project_root)
@@ -239,7 +285,7 @@ def _effect_create_event_callback(
             if event.event_type in (EVENT_MODIFIED, EVENT_CREATED):
                 _effect_process_file_event(
                     event, source_dir, project_root, project_db_path,
-                    reminders_path, function_pattern, content_hashes,
+                    reminders_path, function_pattern, content_hashes, check_later,
                 )
             elif event.event_type == EVENT_DELETED:
                 _effect_process_delete_event(
@@ -267,7 +313,7 @@ def _effect_create_event_callback(
                             timestamp=event.timestamp,
                         ),
                         source_dir, project_root, project_db_path,
-                        reminders_path, function_pattern, content_hashes,
+                        reminders_path, function_pattern, content_hashes, check_later,
                     )
         except sqlite3.Error:
             return

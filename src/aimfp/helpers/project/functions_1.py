@@ -36,6 +36,7 @@ from ._common import (
     _open_project_connection,
     function_name_warnings,
     function_signature_warnings,
+    recorded_code_check,
     record_source_hashes,
     resolve_file_ref,
     strip_dot_slash,
@@ -95,6 +96,7 @@ class FinalizeResult:
     file_id: Optional[int] = None
     error: Optional[str] = None
     warnings: Tuple[str, ...] = ()  # e.g. name not found in the file's source
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -105,6 +107,7 @@ class FinalizeBatchResult:
     finalized_ids: Tuple[int, ...] = ()
     error: Optional[str] = None
     warnings: Tuple[str, ...] = ()  # e.g. names not found in their files' source
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -738,15 +741,17 @@ def finalize_function(
                 error=f"Finalized but timestamp update failed: {timestamp_result.error}"
             )
 
-        # NAME/PARAM CHECK statements ship only with warnings to act on
+        # Statements about a finding ship only with that finding
+        code_check = recorded_code_check(project_root, (file_id,), (function_id,))
         return_statements = gate_return_statements(
-            get_return_statements("finalize_function"), {'warnings': warnings})
+            get_return_statements("finalize_function"), {'warnings': warnings, 'code_check': code_check})
 
         return FinalizeResult(
             success=True,
             function_id=function_id,
             file_id=file_id,
             warnings=warnings,
+            code_check=code_check,
             return_statements=return_statements
         )
 
@@ -902,14 +907,16 @@ def finalize_functions(
                     error=f"Finalized but timestamp update failed for file {file_id}: {timestamp_result.error}"
                 )
 
-        # NAME/PARAM CHECK statements ship only with warnings to act on
+        # Statements about a finding ship only with that finding
+        code_check = recorded_code_check(project_root, file_ids, tuple(f[0] for f in finalizations))
         return_statements = gate_return_statements(
-            get_return_statements("finalize_functions"), {'warnings': warnings})
+            get_return_statements("finalize_functions"), {'warnings': warnings, 'code_check': code_check})
 
         return FinalizeBatchResult(
             success=True,
             finalized_ids=tuple(f[0] for f in finalizations),
             warnings=warnings,
+            code_check=code_check,
             return_statements=return_statements
         )
 

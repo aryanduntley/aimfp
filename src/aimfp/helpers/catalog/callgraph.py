@@ -1241,6 +1241,10 @@ def scan_call_graph(
         CallGraphResult whose 'interactions' can be passed straight to
         add_interactions
     """
+    # Imported here: reader_graph builds on this module's records
+    from .reader_graph import merge_call_edges, reader_call_edges
+    from .reader_run import _effect_read_languages
+
     project_root = project_root or get_cached_project_root()
 
     try:
@@ -1252,9 +1256,14 @@ def scan_call_graph(
             )
 
         prefix = module_path.strip('/') if module_path else None
-        found = build_call_edges(
-            project_root, tracked,
-            lambda path: not prefix or path.startswith(prefix),
+
+        def include(path: str) -> bool:
+            return not prefix or path.startswith(prefix)
+
+        reads = _effect_read_languages(project_root, tuple(p for p in tracked[3] if include(p)))
+        found = merge_call_edges(
+            build_call_edges(project_root, tracked, include),
+            reader_call_edges(reads.files, tracked, include),
         )
 
         return CallGraphResult(

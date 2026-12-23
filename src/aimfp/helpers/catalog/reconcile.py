@@ -23,7 +23,7 @@ Rules:
   not adopted this way.
 - A tracked 'call' edge whose target name no longer appears anywhere in the
   caller's body, or in the untracked same-file helpers it uses, is REPORTED
-  as stale (Python only), never deleted.
+  as stale (Python, or a language with a reader), never deleted.
 - dry_run=True runs everything and rolls back, so the report says exactly
   what a real run would do.
 """
@@ -31,7 +31,7 @@ Rules:
 import ast
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..utils import (
@@ -51,7 +51,9 @@ from .callgraph import (
     fold_untracked_helpers,
     query_tracked_functions,
 )
-from .extract import ExtractedEntities, extract_entities
+from .extract import ExtractedEntities
+from .reader_graph import merge_call_edges, reader_call_edges, stale_reader_calls
+from .reader_run import _effect_read_languages, entities_of
 from .register import (
     _effect_upsert_file,
     _effect_upsert_function,
@@ -237,15 +239,13 @@ def select_entities(
     include_private: bool,
 ) -> ExtractedEntities:
     """Pure: Drop nested functions always, and private names unless asked for."""
-    return ExtractedEntities(
+    return replace(
+        entities,
         functions=tuple(
             f for f in entities.functions
             if not f.is_nested and (include_private or not f.is_private)
         ),
         types=tuple(t for t in entities.types if include_private or not t.is_private),
-        module_docstring=entities.module_docstring,
-        fidelity=entities.fidelity,
-        parse_error=entities.parse_error,
     )
 
 
@@ -288,6 +288,28 @@ def _effect_rename_file(conn: sqlite3.Connection, file_id: int, new_path: str) -
     )
 
 
+def _effect_call_rows(conn: sqlite3.Connection, file_id: int) -> Tuple[Dict[str, Any], ...]:
+    """Effect: The tracked 'call' edges made by one file's functions, with both ends' names."""
+    return tuple(dict(row) for row in conn.execute(
+        """
+        SELECT i.id, s.name AS source_name, t.name AS target_name, tf.path AS target_path,
+               s.id AS source_id, t.id AS target_id
+        FROM interactions i
+        JOIN functions s ON s.id = i.source_function_id
+        JOIN functions t ON t.id = i.target_function_id
+        LEFT JOIN files tf ON tf.id = t.file_id
+        WHERE i.interaction_type = 'call' AND s.file_id = ?
+        ORDER BY i.id
+        """,
+        (file_id,),
+    ).fetchall())
+
+
+def _stale_call_entry(edge: Dict[str, Any], path: str) -> Dict[str, Any]:
+    """Pure: A stale edge as reconcile_paths reports it."""
+    return {**{k: v for k, v in edge.items() if k not in ('source_id', 'target_id')}, 'path': path}
+
+
 def _effect_stale_calls(
     conn: sqlite3.Connection,
     file_id: int,
@@ -306,22 +328,8 @@ def _effect_stale_calls(
         )
     except SyntaxError:
         return ()
-    rows = conn.execute(
-        """
-        SELECT i.id, s.name AS source_name, t.name AS target_name, tf.path AS target_path
-        FROM interactions i
-        JOIN functions s ON s.id = i.source_function_id
-        JOIN functions t ON t.id = i.target_function_id
-        LEFT JOIN files tf ON tf.id = t.file_id
-        WHERE i.interaction_type = 'call' AND s.file_id = ?
-        ORDER BY i.id
-        """,
-        (file_id,),
-    ).fetchall()
-    return tuple(
-        {**edge, "path": path}
-        for edge in find_stale_calls(tuple(dict(r) for r in rows), referenced)
-    )
+    return tuple(_stale_call_entry(edge, path)
+                 for edge in find_stale_calls(_effect_call_rows(conn, file_id), referenced))
 
 
 def _effect_sync_file_entities(
@@ -371,8 +379,8 @@ def _effect_sync_file_entities(
 
     if entities.fidelity != 'full':
         return (functions_added, (), types_added, ())
-    in_source_functions = {fn.name for fn in defined.functions}
-    in_source_types = {ty.name for ty in defined.types}
+    in_source_functions = {fn.name for fn in defined.functions} | defined.other_names
+    in_source_types = {ty.name for ty in defined.types} | defined.other_names
     functions_missing = tuple(
         {"id": fid, "name": name, "path": path}
         for name, fid in sorted(tracked_functions.items())
@@ -410,7 +418,7 @@ def reconcile_paths(
       report it as missing
     - untracked file on disk whose name belongs to exactly one tracked row
       recorded at a folder path (legacy '.' rows): adopt that row
-    Then add the call edges (Python) of every affected file, skipping edges
+    Then add the call edges (Python, or a language with a reader) of every affected file, skipping edges
     already tracked, and report tracked call edges whose target the caller
     no longer references (stale_interactions; never deleted). Watchdog exclusions (.watchdogignore, excluded dirs and
     extensions) are honoured, and files in unsupported languages are skipped.
@@ -456,6 +464,8 @@ def reconcile_paths(
     )
     candidates = tuple(p for p in wanted if p not in excluded)
 
+    # Before the transaction: a slow language reader must not hold the database locked
+    reads = _effect_read_languages(root, candidates)
     conn = _open_project_connection(root)
     try:
         tracked = {p: _effect_tracked_file(conn, p) for p in candidates}
@@ -513,7 +523,7 @@ def reconcile_paths(
             if language is None or source is None:
                 parse_skips.append({"path": path, "reason": "unreadable or unsupported language"})
                 continue
-            defined = select_entities(extract_entities(source, language), True)
+            defined = select_entities(entities_of(path, source, reads), True)
             entities = select_entities(defined, include_private)
             if entities.fidelity == 'none':
                 parse_skips.append({"path": path, "reason": entities.parse_error or "could not parse"})
@@ -523,7 +533,15 @@ def reconcile_paths(
                 stale.extend(_effect_stale_calls(conn, row["id"], path, source))
 
         affected_set = set(affected)
-        found = build_call_edges(root, query_tracked_functions(conn), lambda p: p in affected_set)
+        index = query_tracked_functions(conn)
+        read_edges = reader_call_edges(reads.files, index, lambda p: p in affected_set)
+        found = merge_call_edges(build_call_edges(root, index, lambda p: p in affected_set), read_edges)
+        stale.extend(
+            _stale_call_entry(edge, p)
+            for p in affected if p in reads.files
+            for edge in stale_reader_calls(
+                _effect_call_rows(conn, _effect_tracked_file(conn, p)["id"]), reads.files[p], read_edges, reads.files)
+        )
         inserted = tuple(
             _insert_interaction_if_new(conn, src, tgt, kind, desc)[1]
             for src, tgt, kind, desc in found.edges

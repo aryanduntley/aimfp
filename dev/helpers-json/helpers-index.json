@@ -30,7 +30,7 @@
           "type": "string",
           "required": false,
           "default": "core",
-          "description": "Which context to load: 'core' (workflow, routing, edge cases — default), 'init' (discovery depth, initialization), 'coding' (file loop, DRY, interactions, types), 'case2' (Use Case 2 pipeline)"
+          "description": "Which context to load: 'core' (workflow, routing, edge cases — default), 'init' (discovery depth, initialization), 'coding' (file loop, DRY, interactions, types), 'case2' (Use Case 2 pipeline), 'readers' (setting up a language reader)"
         }
       ],
       "purpose": "Returns supportive context reference documents by variant. All variants auto-provided: core + coding by aimfp_run(is_new_session=true) for initialized projects, case2 by aimfp_run when Case 2 active, init by aimfp_init(). Also callable on demand to reload stale context.",
@@ -43,7 +43,7 @@
       "implementation_notes": [
         "Reads from src/aimfp/reference/guides/supportive_context_{variant}.txt (core uses supportive_context.txt)",
         "Returns: {success: true, content: str, variant: str, token_estimate: int, source: str}",
-        "Valid variants: core, init, coding, case2",
+        "Valid variants: core, init, coding, case2, readers (on demand only)",
         "Core + coding variants auto-bundled by aimfp_run(is_new_session=true) for initialized projects",
         "Case2 variant auto-bundled by aimfp_run when user_directives_status is set; init variant auto-bundled by aimfp_init()",
         "No database access — pure file read operation"

@@ -79,6 +79,8 @@ def render_text(result: AuditResult) -> str:
     info = sorted(set(result.counts) - set(result.blocking) - set(result.warnings))
     for category in info:
         lines.append(f"  {'info':8} {category}: {result.counts[category]}")
+    for gap in scope.get('not_checked', ()):
+        lines.append(f"  not checked: {gap['files']} {gap['language']} file(s) — checked {gap['checked']}; {gap['reason']}")
     if result.report_path:
         lines.append(f"report: {result.report_path}")
     return '\n'.join(lines)

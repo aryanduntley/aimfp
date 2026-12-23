@@ -33,7 +33,8 @@ from ...watchdog.config import (
     should_exclude,
 )
 from ...watchdog.reconciliation import _read_user_exclusions, _read_watchdogignore
-from .extract import ExtractedEntities, extract_entities
+from .extract import ExtractedEntities
+from .reader_run import _effect_read_languages, entities_of
 
 
 # ============================================================================
@@ -311,6 +312,7 @@ def scan_source_tree(
             scan_root, project_root, excluded_dirs, excluded_extensions, ignore_patterns
         )
 
+        reads = _effect_read_languages(project_root, relative_paths)
         files: list = []
         skipped: list = []
         parse_failures: list = []
@@ -332,7 +334,7 @@ def scan_source_tree(
                 skipped.append(relative_path)
                 continue
 
-            entities = extract_entities(source, language)
+            entities = entities_of(relative_path, source, reads)
             if entities.parse_error:
                 parse_failures.append(relative_path)
 

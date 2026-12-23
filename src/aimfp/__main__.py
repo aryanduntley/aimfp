@@ -16,6 +16,10 @@ Usage:
                                      List user directives, or approve / revoke one.
                                      approve is interactive (a person types the
                                      name back) and refuses a non-terminal stdin.
+    python -m aimfp readers list|approve|revoke
+                                     List the commands this project uses to read
+                                     other languages, or allow / forbid them on
+                                     this computer. approve is interactive.
     python -m aimfp --project-dir <rel>
                                      Keep this folder's project databases at
                                      <cwd>/<rel> instead of <cwd>/.aimfp-project.
@@ -54,7 +58,7 @@ def _apply_server_flags(argv: tuple) -> None:
 
 
 def main() -> None:
-    """Start the AIMFP MCP server, run `aimfp audit` / `aimfp directives`, or print the system prompt."""
+    """Start the AIMFP MCP server, run `aimfp audit` / `directives` / `readers`, or print the system prompt."""
     if len(sys.argv) > 1 and sys.argv[1] == "audit":
         from .helpers.audit.cli import main_audit
         sys.exit(main_audit(sys.argv[2:]))
@@ -62,6 +66,10 @@ def main() -> None:
     if len(sys.argv) > 1 and sys.argv[1] == "directives":
         from .helpers.user_directives.cli import main_directives
         sys.exit(main_directives(sys.argv[2:]))
+
+    if len(sys.argv) > 1 and sys.argv[1] == "readers":
+        from .helpers.catalog.reader_cli import main_readers
+        sys.exit(main_readers(sys.argv[2:]))
 
     if "--system-prompt" in sys.argv:
         prompt_path = Path(__file__).parent / "reference" / "system_prompt.txt"

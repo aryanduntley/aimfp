@@ -335,6 +335,23 @@ def review_entry(row: Dict[str, Any], ident: Dict[str, Any], triage: Tuple[str, 
     }
 
 
+def changed_since_described(index: CodeIndex) -> Dict[str, Tuple[str, ...]]:
+    """
+    Pure: path -> functions whose code hash differs from the one recorded with
+    their description. The cheap part of description_findings: no triage, so
+    it can run after every edit.
+    """
+    code = {f.file_id: (f.path, {fn.name: fn.body_hash for fn in f.entities.functions})
+            for f in index.files if f.fidelity == 'full' and f.file_id is not None}
+    changed: Dict[str, List[str]] = {}
+    for row in index.snapshot.functions:
+        path, hashes = code.get(row['file_id'], (None, {}))
+        now = hashes.get(row['name'])
+        if row['source_hash'] and now and now != row['source_hash'] and (row['purpose'] or '').strip():
+            changed.setdefault(path, []).append(row['name'])
+    return {path: tuple(names) for path, names in changed.items()}
+
+
 def description_findings(
     index: CodeIndex,
     repo_texts: Callable[[], Iterable[str]] = tuple,
@@ -369,13 +386,14 @@ def description_findings(
         if code is None:
             continue    # gone from the source: audit_functions reports it as stale
         ident = {'function_id': row['id'], 'name': row['name'], 'path': facts.path}
-        if (row['purpose'] or '').strip():
+        tree = index.trees.get(facts.path)
+        if (row['purpose'] or '').strip() and code.body_hash is not None:
             unhashed = row['source_hash'] is None
             if (unhashed and index.snapshot.has_source_hash) or (not unhashed and row['source_hash'] != code.body_hash):
-                tree = index.trees.get(facts.path)
+                # Triage needs the parsed code; a language reader gives only the hash
                 node = function_node(tree, row['name'])
                 triage = description_triage(row, code, node, tracked_names,
-                                            file_tokens(facts.path, tree), repo_words)
+                                            file_tokens(facts.path, tree), repo_words) if tree is not None else ()
                 if not unhashed:
                     stale.append({**review_entry(row, ident, triage, node),
                                   'recorded_hash': row['source_hash'], 'current_hash': code.body_hash})
@@ -383,12 +401,14 @@ def description_findings(
                     needs_review.append(review_entry(row, ident, triage, node))
                 else:
                     unbaselined.append(ident)
+        if tree is None:
+            continue
         own = frozenset(p['name'].lstrip('*') for p in code.parameters)
         dangling.extend({**ident, **mention} for mention in dangling_in(description_texts(row), known, own))
 
     for row in index.snapshot.types:
         facts = in_scope.get(row['file_id'])
-        if facts is None or not row.get('description'):
+        if facts is None or facts.path not in index.trees or not row.get('description'):
             continue
         dangling.extend(
             {'type_id': row['id'], 'name': row['name'], 'path': facts.path, **mention}

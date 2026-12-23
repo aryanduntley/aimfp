@@ -357,7 +357,7 @@
         "If status='in_progress': tracked files now auto-link to this subtask instead of its parent task (get_task_context for the parent still includes them).",
         "If status changed: call add_note(note_type='task_context', reference_table='subtasks', reference_id=<subtask_id>) describing the change",
         "If status='completed': check get_incomplete_subtasks_by_task(task_id) — if empty, parent task can resume",
-        "If status='completed' was REFUSED by the tracking audit: the error lists the blocking categories, the report path and the exact fix calls (reconcile_paths / apply_audit_fixes / prose updates) — run them and complete again, or pass audit_override_reason='<why>' (recorded as a warning note). If the result carries audit: warnings to review, would_block (the user set audit_gate='warn': completion succeeded, but fix those soon), or overridden=true. Read audit.report_path for the full list."
+        "If status='completed' was REFUSED by the tracking audit: the error lists the blocking categories, the report path and the exact fix calls (reconcile_paths / apply_audit_fixes / prose updates) — run them and complete again, or pass audit_override_reason='<why>' (recorded as a warning note). If the result carries audit: not_checked files the gate could not read (verify their tracking by reading them), warnings to review, would_block (the user set audit_gate='warn': completion succeeded, but fix those soon), or overridden=true. Read audit.report_path for the full list."
       ],
       "target_database": "project",
       "used_by_directives": [
@@ -818,7 +818,7 @@
         "If status='in_progress': tracked files now auto-link to this sidequest instead of the paused task, until it leaves in_progress.",
         "If status changed: call add_note(note_type='task_context', reference_table='sidequests', reference_id=<sidequest_id>) describing the change",
         "If status='completed': paused task/subtask can now resume (check paused_task_id/paused_subtask_id)",
-        "If status='completed' was REFUSED by the tracking audit: the error lists the blocking categories, the report path and the exact fix calls (reconcile_paths / apply_audit_fixes / prose updates) — run them and complete again, or pass audit_override_reason='<why>' (recorded as a warning note). If the result carries audit: warnings to review, would_block (the user set audit_gate='warn': completion succeeded, but fix those soon), or overridden=true. Read audit.report_path for the full list."
+        "If status='completed' was REFUSED by the tracking audit: the error lists the blocking categories, the report path and the exact fix calls (reconcile_paths / apply_audit_fixes / prose updates) — run them and complete again, or pass audit_override_reason='<why>' (recorded as a warning note). If the result carries audit: not_checked files the gate could not read (verify their tracking by reading them), warnings to review, would_block (the user set audit_gate='warn': completion succeeded, but fix those soon), or overridden=true. Read audit.report_path for the full list."
       ],
       "target_database": "project",
       "used_by_directives": [

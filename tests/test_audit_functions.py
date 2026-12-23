@@ -200,6 +200,28 @@ def test_types_missing_stale_incomplete(project):
     assert f["incomplete_types"][0]["fields"] == ["description"]
 
 
+def test_empty_type_definitions_warn_in_every_language(project):
+    _write(project, "src/shape.ts", "export type Shape = { w: number }\n")
+    ts = catalog_files([{"name": "shape.ts", "path": "src/shape.ts", "language": "typescript"}],
+                       project_root=project).ids[0]
+    _exec(project, "UPDATE types SET definition_json = '{}' WHERE name = 'Point'")
+    add = "INSERT INTO types (name, file_id, definition_json, description, is_reserved) VALUES (?, ?, ?, 'd', ?)"
+    _exec(project, add, ("Shape", ts, "{}", 0))
+    _exec(project, add, ("Full", ts, '{"kind": "alias"}', 0))
+    _exec(project, add, ("MidFlow", ts, "{}", 1))
+    _exec(project, add, ("NoFile", None, "{}", 0))
+
+    whole = audit_functions(project_root=project)
+    found = _report(project, whole)["findings"]["empty_type_definitions"]
+    assert {(t["name"], t["path"]) for t in found} == {
+        ("Point", "src/geo.py"), ("Shape", "src/shape.ts"), ("NoFile", None)}
+    assert "empty_type_definitions" in whole.warnings
+    assert "empty_type_definitions" not in whole.blocking
+
+    scoped = audit_functions(paths=["src/shape.ts"], project_root=project)
+    assert [t["name"] for t in _report(project, scoped)["findings"]["empty_type_definitions"]] == ["Shape"]
+
+
 def test_files_untracked_missing_and_without_functions(project):
     _write(project, "src/new.py", "def f():\n    return 1\n")
     _write(project, "src/consts.py", "X = 1\n")

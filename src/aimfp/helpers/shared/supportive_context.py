@@ -4,7 +4,8 @@ AIMFP Helper Functions - Global Supportive Context
 Returns supportive context reference documents for AI sessions.
 All variants auto-provided: core + coding by aimfp_run(is_new_session=true),
 case2 by aimfp_run when Case 2 active, init by aimfp_init().
-Also callable on demand to reload stale context.
+Also callable on demand to reload stale context. 'readers' (setting up a
+language reader) is never auto-provided.
 
 All functions are pure FP - immutable data, explicit parameters, Result types.
 
@@ -27,13 +28,14 @@ GUIDES_DIR: str = str(
     Path(__file__).parent.parent.parent / "reference" / "guides"
 )
 
-VALID_VARIANTS: Tuple[str, ...] = ('core', 'init', 'coding', 'case2')
+VALID_VARIANTS: Tuple[str, ...] = ('core', 'init', 'coding', 'case2', 'readers')
 
 VARIANT_FILES: dict = {
     'core': 'supportive_context.txt',
     'init': 'supportive_context_init.txt',
     'coding': 'supportive_context_coding.txt',
     'case2': 'supportive_context_case2.txt',
+    'readers': 'supportive_context_readers.txt',
 }
 
 # Presence-gated one-liner appended to the core context ONLY when InterCommAIMFP is

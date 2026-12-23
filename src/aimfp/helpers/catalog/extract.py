@@ -4,7 +4,7 @@ AIMFP Helper Functions - Source Entity Extraction
 Pure extraction of function and type signatures from source text. No I/O: callers
 pass file content in and get immutable records back.
 
-Two fidelity levels, deliberately:
+Without help, two fidelity levels, deliberately:
 
 - **Python** uses the stdlib ``ast`` module and yields full signatures — parameter
   names with annotations and defaults, return annotation, docstring-derived purpose,
@@ -12,6 +12,9 @@ Two fidelity levels, deliberately:
 - **Every other language** falls back to the regex ``FUNCTION_PATTERNS`` already
   maintained in ``watchdog/config.py`` and yields names and line numbers only.
   Parameters and returns come back empty for the AI to fill in.
+
+A project can supply a reader for a language (reader_run.py), which brings its
+files to full fidelity too; its output becomes these same records.
 
 The asymmetry is honest rather than unfortunate: a regex that reliably parses
 parameter lists across JS/TS/Rust/Go does not exist, and pretending otherwise would
@@ -24,8 +27,9 @@ it or register the file with zero entities.
 
 import ast
 import hashlib
+import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 from ...database.connection import decode_json_layers
 from ...watchdog.config import get_function_pattern
@@ -53,7 +57,13 @@ _TYPE_BASE_KINDS: Dict[str, str] = {
 
 @dataclass(frozen=True)
 class ExtractedFunction:
-    """A function signature recovered from source text."""
+    """
+    A function signature recovered from source text.
+
+    signature says how its parameters may be compared with a record: 'exact'
+    (Python), 'flexible' (a language reader: parameters taken apart in place
+    have no name of their own) or 'unknown' (there is nothing to compare).
+    """
     name: str
     line: int
     purpose: Optional[str] = None
@@ -64,6 +74,7 @@ class ExtractedFunction:
     is_effect: bool = False
     is_nested: bool = False
     body_hash: Optional[str] = None
+    signature: str = 'exact'
 
 
 @dataclass(frozen=True)
@@ -79,12 +90,17 @@ class ExtractedType:
 
 @dataclass(frozen=True)
 class ExtractedEntities:
-    """Everything recovered from a single source file."""
+    """
+    Everything recovered from a single source file. other_names: names the
+    file declares that are neither a listed function nor a type (values, from
+    a language reader), so a tracked one is not taken for gone.
+    """
     functions: Tuple[ExtractedFunction, ...] = ()
     types: Tuple[ExtractedType, ...] = ()
     module_docstring: Optional[str] = None
     fidelity: str = 'none'
     parse_error: Optional[str] = None
+    other_names: FrozenSet[str] = frozenset()
 
 
 # ============================================================================
@@ -460,11 +476,14 @@ def normalize_recorded_parameters(recorded: Any) -> Any:
 
 def source_parameter_facts(parameters: Tuple[Dict[str, Any], ...]) -> Tuple[Tuple[str, bool], ...]:
     """Pure: (name, required) for each parameter_records entry."""
-    return tuple(
-        (bare_parameter_name(p['name']),
-         p.get('default') is None and p.get('kind') not in ('var_positional', 'var_keyword'))
-        for p in parameters
-    )
+    return tuple((bare_parameter_name(p['name']), is_required_parameter(p)) for p in parameters)
+
+
+def is_required_parameter(parameter: Dict[str, Any]) -> bool:
+    """Pure: Whether a source parameter must be passed: what the record says, else it has no default and is not variadic."""
+    if isinstance(parameter.get('required'), bool):
+        return parameter['required']
+    return parameter.get('default') is None and parameter.get('kind') not in ('var_positional', 'var_keyword')
 
 
 def parameter_mismatches(recorded: Any, parameters: Tuple[Dict[str, Any], ...]) -> Tuple[str, ...]:
@@ -504,9 +523,49 @@ def parameter_mismatches(recorded: Any, parameters: Tuple[Dict[str, Any], ...]) 
         if required is not None and name in required_in_code and required != required_in_code[name]:
             problems.append(
                 f"'{name}' recorded as {'required' if required else 'optional'} but the code "
-                f"{'gives no default' if required_in_code[name] else 'gives a default'}"
+                f"{'requires it' if required_in_code[name] else 'makes it optional'}"
             )
     return tuple(problems)
+
+
+def _unmarked(name: Any) -> str:
+    """Pure: A parameter name without the '...' before it or the '?' after it other languages write."""
+    return re.sub(r'^\.\.\.|\?$', '', bare_parameter_name(name)).strip()
+
+
+def function_parameter_mismatches(recorded: Any, function: ExtractedFunction) -> Tuple[str, ...]:
+    """
+    Pure: parameter_mismatches for a function, by how its signature may be
+    compared ('unknown': never; 'exact': as it stands).
+
+    'flexible' accepts what a person would reasonably record: any name for a
+    parameter taken apart in place ({ a, b }), or its fields one by one when
+    it is the only parameter, and `unused` for `_unused`.
+    """
+    if function.signature == 'unknown':
+        return ()
+    if function.signature == 'exact' or recorded_parameter_facts(recorded) is None:
+        return parameter_mismatches(recorded, function.parameters)
+
+    code = function.parameters
+    stated = [{**p, 'name': _unmarked(p['name'])} for p in normalize_recorded_parameters(recorded)]
+    names = [p['name'] for p in stated]
+    if len(code) == 1 and 'fields' in code[0] and names and all(
+        name in code[0]['fields'] or re.search(rf'\b{re.escape(name)}\b', code[0].get('type') or '')
+        for name in names
+    ):
+        return ()
+
+    def accepted(parameter: Dict[str, Any], position: int) -> str:
+        name = _unmarked(parameter['name'])
+        if len(code) != len(names):
+            return name
+        given = names[position]
+        return given if 'fields' in parameter or name.lstrip('_') == given else name
+
+    return parameter_mismatches(
+        [{k: v for k, v in p.items() if v is not None} for p in stated],
+        tuple({**p, 'name': accepted(p, i)} for i, p in enumerate(code)))
 
 
 # ============================================================================

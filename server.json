@@ -8,13 +8,13 @@
     "source": "github"
   },
   "websiteUrl": "https://github.com/aryanduntley/aimfp",
-  "version": "1.71.0",
+  "version": "1.72.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "aimfp",
-      "version": "1.71.0",
+      "version": "1.72.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

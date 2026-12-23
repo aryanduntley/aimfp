@@ -39,7 +39,7 @@
       "return_statements": [
         "SCAN IS READ-ONLY — nothing was written. Review the inventory, enrich purposes where extraction left them null, then register via catalog_files first (functions and types need file_id).",
         "ORDER MATTERS: catalog_files → capture returned IDs → catalog_functions and catalog_types using those file_ids → then compose the existing batch tools: add_files_to_module, add_file_flows, add_interactions, add_types_functions.",
-        "FIDELITY: files with fidelity='full' (Python) carry real parameters and returns. Files with fidelity='names_only' carry names and line numbers only — you MUST supply purpose, parameters, and returns yourself before cataloging, or the entries will be invisible to future lookup.",
+        "FIDELITY: files with fidelity='full' (Python, or a language with an approved reader) carry real parameters and returns. Files with fidelity='names_only' carry names and line numbers only — you MUST supply purpose, parameters, and returns yourself before cataloging, or the entries will be invisible to future lookup.",
         "Large result sets: narrow with module_path and catalog one module at a time rather than registering hundreds of functions in a single pass.",
         "If total_files is large and untracked_files equals it, this is a first-time adoption. Confirm the codebase is FP-compliant before cataloging — AIMFP rejects OOP codebases, and cataloging one commits you to tracking code the FP directives will fight."
       ],
@@ -71,14 +71,14 @@
         }
       ],
       "purpose": "Build the interaction graph for already-cataloged functions: which tracked function calls which. Read-only — returns tuples shaped for add_interactions, which does the writing. Run AFTER catalog_files and catalog_functions. Resolution is conservative and strictest-first (explicit import, then same-file, then module alias, then project-wide unique name), following re-export chains through modules that define no functions of their own. Ambiguous targets are dropped and counted rather than guessed at, because a wrong edge sends future refactors chasing dependencies that do not exist.",
-      "error_handling": "Returns error if no tracked functions exist (catalog files and functions first). Files that fail to parse are skipped rather than aborting the scan. Non-Python files are skipped — call graph extraction requires ast.",
+      "error_handling": "Returns error if no tracked functions exist (catalog files and functions first). Files that fail to parse are skipped rather than aborting the scan. Files in another language are skipped unless a language reader covers them.",
       "is_tool": true,
       "is_sub_helper": false,
       "return_statements": [
         "READ-ONLY — nothing was written. Pass the returned 'interactions' straight to add_interactions to persist the graph; edges already tracked are skipped, so re-running is safe. Batch in chunks of a few hundred for large codebases.",
         "Review 'resolved_by': 'import' / 'local' / 'reexport' / 'module_alias' are certain. 'unique_name' appears only for files with a star import (the one way Python reaches another module's function without naming it); builtins and names a function binds itself never resolve to project functions.",
         "'unresolved_count' greater than zero means real call edges were dropped as ambiguous. Inspect 'unresolved_sample' and add those interactions manually if they matter.",
-        "Python only. A polyglot codebase gets no edges for its non-Python files — record those interactions manually or leave the graph partial knowingly.",
+        "Python, plus languages with an approved reader (get_supportive_context(variant='readers')). Other files get no edges: record those interactions manually.",
         "After writing interactions, link types to functions via add_types_functions to complete the index.",
         "Edges include functions used as values (descriptions say 'references X') and calls made inside untracked same-file helpers ('via _helper'), credited to the tracked function that uses them.",
         "Edges already recorded but no longer made by the code are not reported here: audit_interactions lists them (stale, or repoints when the call moved)."
@@ -164,7 +164,7 @@
       ],
       "implementation_notes": [
         "Returns: {dry_run, files_cataloged[{id, path}], files_renamed[{id, from, to}], files_missing[{id, path}], functions_added[{id, name, path}], functions_missing_in_source[...], types_added[...], types_missing_in_source[...], interactions_added, interactions_skipped, stale_interactions[{id, source_name, target_name, target_path, path}], unresolved_calls[], skipped[{path, reason}]}",
-        "Missing-in-source is reported only for full-fidelity (Python) parses; name-only extraction can miss forms such as arrow functions.",
+        "Missing-in-source is reported only at full fidelity (Python, or a language with an approved reader); name-only extraction can miss forms such as arrow functions.",
         "Rename pairing: a vanished tracked path and an untracked path in the same call with the same basename, unique on both sides.",
         "Stale = interaction_type 'call', caller still defined in the file, and the target's name (or an 'import ... as' alias of it) appears nowhere in the caller's body. Unresolvable calls and callback references are therefore never flagged; other interaction types never are.",
         "Explicit renames apply when 'from' is tracked and gone from disk and 'to' exists and is untracked; refusals land in skipped[] as 'from -> to' with the reason. They take precedence over basename pairing."

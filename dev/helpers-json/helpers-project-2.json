@@ -217,8 +217,10 @@
       "is_tool": true,
       "is_sub_helper": false,
       "return_statements": [
-        "Every public function and exported type in this file must be reserved and finalized (unless data/config only); task completion audits it.",
-        "FLOWS/MODULE: confirm the declared flows still fit (add_file_flows / remove_file_from_flow). Domain logic or an external-dependency wrapper → add_file_to_module (search_modules first); orchestrators need no module.",
+        "[when:code_check.untracked] code_check.untracked: public functions/types in the file that nobody tracks. Reserve and finalize them now (reserve_functions, reserve_types), or say why not.",
+        "[when:code_check.outside_module] code_check.outside_module: the file sits in a module's folder but in no module. Domain logic or an external-dependency wrapper → add_file_to_module; an orchestrator needs none.",
+        "[when:code_check.without_flow] code_check.without_flow: the file declares no flow. add_file_flows, or update_file(no_flow_reason=...) for config/data.",
+        "[when:code_check.not_checked] The file could not be read in full: check by reading that every public function and exported type in it is reserved and finalized.",
         "Call aimfp_run(is_new_session=false) at your next checkpoint for watchdog findings."
       ],
       "target_database": "project",
@@ -308,8 +310,10 @@
       "is_tool": true,
       "is_sub_helper": false,
       "return_statements": [
-        "Every public function and exported type in these files must be reserved and finalized (unless data/config only); task completion audits them.",
-        "FLOWS/MODULE: confirm each file's declared flows still fit (add_file_flows / remove_file_from_flow). Domain logic or external-dependency wrappers → add_file_to_module (search_modules first); orchestrators need no module.",
+        "[when:code_check.untracked] code_check.untracked: public functions/types in the file that nobody tracks. Reserve and finalize them now (reserve_functions, reserve_types), or say why not.",
+        "[when:code_check.outside_module] code_check.outside_module: the file sits in a module's folder but in no module. Domain logic or an external-dependency wrapper → add_file_to_module; an orchestrator needs none.",
+        "[when:code_check.without_flow] code_check.without_flow: the file declares no flow. add_file_flows, or update_file(no_flow_reason=...) for config/data.",
+        "[when:code_check.not_checked] The file could not be read in full: check by reading that every public function and exported type in it is reserved and finalized.",
         "Call aimfp_run(is_new_session=false) at your next checkpoint for watchdog findings."
       ],
       "target_database": "project",

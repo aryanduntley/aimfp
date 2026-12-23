@@ -19,6 +19,7 @@ from aimfp.helpers.project.subtasks_sidequests import (
     add_sidequest, add_subtask, update_sidequest, update_subtask,
 )
 from aimfp.helpers.project.themes_flows_2 import add_completion_path
+from aimfp.helpers.project.functions_2 import update_function
 from aimfp.watchdog.config import REMINDER_AUDIT_DRIFT
 from aimfp.watchdog.reminders import _effect_read_reminders
 from aimfp.watchdog.watcher import _effect_process_file_event
@@ -274,6 +275,16 @@ def test_drift_reminder_dropped_after_database_fix(work):
     report = audit_tracking(paths=["src/app.py"], include=["interactions"], project_root=root).report_path
     assert apply_audit_fixes("fix", report=report, apply=["missing_interactions", "stale_interactions"],
                              project_root=root).success
+    assert refresh_audit_drift_reminders(root) == 1                         # the description is still the old code's
+    (left,) = [r for r in _effect_read_reminders(reminders) if r["type"] == REMINDER_AUDIT_DRIFT]
+    assert "interactions" not in left["message"] and "code changed since described" in left["message"]
+
+    conn = sqlite3.connect(db)
+    changed = [r[0] for r in conn.execute(
+        "SELECT f.id FROM functions f JOIN files i ON i.id = f.file_id WHERE i.path = 'src/app.py'")]
+    conn.close()
+    for function_id in changed:
+        assert update_function(function_id, purpose="What it does now", project_root=root).success
     assert refresh_audit_drift_reminders(root) == 0
     assert not [r for r in _effect_read_reminders(reminders) if r["type"] == REMINDER_AUDIT_DRIFT]
 

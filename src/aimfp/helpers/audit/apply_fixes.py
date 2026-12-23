@@ -57,7 +57,8 @@ from ..utils import (
 )
 from ..shared.return_gates import gate_return_statements
 from ..project.functions_2 import plan_edge_repoints
-from ..catalog.extract import ExtractedFunction, extract_entities
+from ..catalog.extract import ExtractedFunction, is_required_parameter
+from ..catalog.reader_run import LanguageReads, _effect_read_languages, entities_of
 from ..catalog.scan import _effect_read_source
 from ...watchdog.config import detect_language
 from .exemptions import EXEMPTABLE
@@ -291,8 +292,9 @@ def parameters_from_source(
         {
             'name': p['name'],
             'type': p.get('type'),
-            'required': p.get('default') is None and p.get('kind') not in ('var_positional', 'var_keyword'),
+            'required': is_required_parameter(p),
             **({'default': p['default']} if p.get('default') is not None else {}),
+            **({'fields': p['fields']} if 'fields' in p else {}),
             **({'kind': p['kind']} if p.get('kind') not in (None, 'positional') else {}),
             **({'description': descriptions[bare(p['name'])]} if bare(p['name']) in descriptions else {}),
         }
@@ -332,15 +334,24 @@ def _has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
 
 
 def _source_function(project_root: str, path: str, name: str,
-                     cache: Dict[str, Any]) -> Optional[ExtractedFunction]:
+                     cache: Dict[str, Any], reads: LanguageReads) -> Optional[ExtractedFunction]:
     """Effect: A top-level function as the file defines it (files read once per call)."""
     if path not in cache:
         source = _effect_read_source(os.path.join(project_root, path))
-        cache[path] = None if source is None else extract_entities(source, detect_language(path))
+        cache[path] = None if source is None else entities_of(path, source, reads)
     entities = cache[path]
     if entities is None or entities.fidelity != 'full':
         return None
     return next((f for f in entities.functions if f.name == name and not f.is_nested), None)
+
+
+def _plan_source_paths(conn: sqlite3.Connection, plan: FixPlan) -> Tuple[str, ...]:
+    """Effect: Files whose code a plan re-reads (signatures, code hashes)."""
+    wanted = {item.get('function_id') for item in
+              (*plan.refresh_signatures, *plan.baseline_hashes, *plan.add_exemptions)}
+    return tuple(dict.fromkeys(
+        fn['path'] for fid in wanted if fid is not None
+        for fn in (_function_with_path(conn, fid),) if fn is not None and fn['path']))
 
 
 def _function_with_path(conn: sqlite3.Connection, function_id: int) -> Optional[Dict[str, Any]]:
@@ -382,6 +393,7 @@ def _apply_plan(
     conn: sqlite3.Connection,
     project_root: str,
     plan: FixPlan,
+    reads: LanguageReads = LanguageReads(),
 ) -> Tuple[Dict[str, int], List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]]]:
     """
     Effect: Apply every change of a plan through one connection (no commit).
@@ -536,8 +548,8 @@ def _apply_plan(
         if fn is None:
             skip('refresh_signatures', item, 'function not found')
             continue
-        extracted = _source_function(project_root, fn['path'] or '', fn['name'], sources)
-        if extracted is None:
+        extracted = _source_function(project_root, fn['path'] or '', fn['name'], sources, reads)
+        if extracted is None or extracted.signature == 'unknown':
             skip('refresh_signatures', item, 'not defined in the source at full fidelity')
             continue
         params = encode_json_field(parameters_from_source(extracted, decode_json_layers(fn['parameters'])))
@@ -574,7 +586,7 @@ def _apply_plan(
         if fn is None:
             skip('baseline_hashes', item, 'function not found')
             continue
-        extracted = _source_function(project_root, fn['path'] or '', fn['name'], sources)
+        extracted = _source_function(project_root, fn['path'] or '', fn['name'], sources, reads)
         if extracted is None or not extracted.body_hash:
             skip('baseline_hashes', item, 'not defined in the source at full fidelity')
             continue
@@ -602,7 +614,7 @@ def _apply_plan(
                 (item['category'], entity_id)):
             skip('add_exemptions', item, 'already exempted (unexempt_ids first to change the reason)')
             continue
-        extracted = (_source_function(project_root, entity['path'] or '', entity['name'], sources)
+        extracted = (_source_function(project_root, entity['path'] or '', entity['name'], sources, reads)
                      if kind == 'function' else None)
         conn.execute(f"INSERT INTO audit_exemptions (category, {kind}_id, reason, code_hash) VALUES (?, ?, ?, ?)",
                      (item['category'], entity_id, item['reason'], extracted.body_hash if extracted else None))
@@ -750,7 +762,9 @@ def apply_audit_fixes(
 
     conn = _open_project_connection(root)
     try:
-        applied, skipped, manifest = _apply_plan(conn, root, plan)
+        # Readers run before the first write: a slow one must not hold the database locked
+        reads = _effect_read_languages(root, _plan_source_paths(conn, plan))
+        applied, skipped, manifest = _apply_plan(conn, root, plan, reads)
         note_id = None
         if any(manifest.values()):
             cursor = conn.execute(

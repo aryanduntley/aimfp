@@ -31,7 +31,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from ..utils import get_user_preferences_db_path, _open_connection
 from .apply_fixes import CATEGORY_OPERATIONS
-from .code_index import build_code_index, build_scope_request, scope_summary
+from .code_index import build_code_index, build_scope_request, not_checked_summary, scope_summary
 from .functions_audit import reconcile_targets
 from .reports import categories_at, finish_audit
 from .tracking_audit import GATE_AUDITS, run_tracking_audit
@@ -69,6 +69,7 @@ class GateVerdict:
     files_audited: int = 0
     fix_steps: Tuple[str, ...] = ()
     skipped_reason: Optional[str] = None
+    not_checked: Tuple[Dict[str, Any], ...] = ()
 
 
 # ============================================================================
@@ -132,9 +133,10 @@ def gate_summary(verdict: GateVerdict) -> Optional[Dict[str, Any]]:
     """
     Pure: The compact audit block a successful completion returns (None when
     nothing to say). In warn mode, would_block lists what block mode would
-    have refused, with the fix steps.
+    have refused, with the fix steps. not_checked lists the linked files the
+    audit could not check, which a completion must not pass over in silence.
     """
-    if not verdict.blocking and not verdict.warnings:
+    if not verdict.blocking and not verdict.warnings and not verdict.not_checked:
         return None
     return {
         'mode': verdict.mode,
@@ -143,6 +145,7 @@ def gate_summary(verdict: GateVerdict) -> Optional[Dict[str, Any]]:
         'warnings': verdict.warnings,
         'report_path': verdict.report_path,
         **({'fix_steps': list(verdict.fix_steps)} if verdict.fix_steps else {}),
+        **({'not_checked': list(verdict.not_checked)} if verdict.not_checked else {}),
     }
 
 
@@ -188,7 +191,8 @@ def audit_work_item(project_root: str, table: str, item_id: int) -> GateVerdict:
         blocking = {c: counts[c] for c in categories_at(counts, 'block')}
         warnings = {c: counts[c] for c in categories_at(counts, 'warn')}
         if not blocking:
-            return GateVerdict(blocked=False, mode=mode, warnings=warnings, files_audited=len(index.files))
+            return GateVerdict(blocked=False, mode=mode, warnings=warnings, files_audited=len(index.files),
+                               not_checked=not_checked_summary(index))
         reconcile = reconcile_targets(findings)
         report = finish_audit(project_root, 'task_gate', scope_summary(index), findings,
                               extra={'reconcile_paths': list(reconcile)})
@@ -200,6 +204,7 @@ def audit_work_item(project_root: str, table: str, item_id: int) -> GateVerdict:
             report_path=report.report_path,
             files_audited=len(index.files),
             fix_steps=fix_steps(blocking, report.report_path, reconcile),
+            not_checked=not_checked_summary(index),
         )
     except Exception as exc:
         return GateVerdict(blocked=False, mode=mode, skipped_reason=f"audit could not run: {exc}")

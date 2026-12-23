@@ -19,11 +19,12 @@ Helpers in this file:
 import sqlite3
 import json
 from dataclasses import dataclass
-from typing import Optional, List, Tuple, Dict, Any
+from typing import Optional, List, Tuple, Dict, Any, Mapping
 
 # Import global utilities
-from ..utils import get_return_statements, encode_json_field
+from ..utils import get_return_statements, encode_json_field, decode_json_layers
 from .note_refs import NoteRef, query_note_refs, note_ref_return_statements
+from ..shared.return_gates import gate_return_statements
 from ..shared.slugs import mint_slug
 from ..shared.fts_query import (
     tokenize_search_terms, build_fts_match_expression, build_like_clause,
@@ -31,7 +32,7 @@ from ..shared.fts_query import (
 )
 
 # Import update_file_timestamp from files_2
-from ._common import _check_file_exists, _check_type_exists, _create_deletion_note, get_cached_project_root, _open_project_connection
+from ._common import _check_file_exists, _check_type_exists, _create_deletion_note, get_cached_project_root, _open_project_connection, recorded_code_check
 from .files_2 import update_file_timestamp
 
 
@@ -54,6 +55,15 @@ class TypeRecord:
     file_path: Optional[str]  # From JOIN with files table
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class TypeFinalization:
+    """Immutable values finalize writes to a type row: sent fields over stored ones."""
+    definition_json: Optional[str]  # JSON string
+    description: Optional[str]
+    links_json: Optional[str]  # JSON string
+    file_id: Optional[int]
 
 
 @dataclass(frozen=True)
@@ -82,6 +92,7 @@ class FinalizeResult:
     type_id: Optional[int] = None
     file_id: Optional[int] = None
     error: Optional[str] = None
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -91,6 +102,7 @@ class FinalizeBatchResult:
     success: bool
     finalized_ids: Tuple[int, ...] = ()
     error: Optional[str] = None
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -101,6 +113,7 @@ class UpdateResult:
     type_id: Optional[int] = None
     file_id: Optional[int] = None
     error: Optional[str] = None
+    code_check: Optional[Dict[str, Any]] = None  # what the code has that is not recorded yet; None = nothing
     return_statements: Tuple[str, ...] = ()  # AI guidance for next steps
 
 
@@ -161,17 +174,17 @@ def validate_type_id_in_name(name: str, type_id: int) -> bool:
     return expected_pattern in name
 
 
-def serialize_definition(definition: Dict[str, Any]) -> str:
+def serialize_definition(definition: Optional[Dict[str, Any]]) -> Optional[str]:
     """
     Pure: Serialize an ADT definition for types.definition_json.
 
     Delegates to encode_json_field, so pre-encoded JSON text is stored once.
 
     Args:
-        definition: ADT definition object, or pre-encoded JSON text
+        definition: ADT definition object, pre-encoded JSON text, or None
 
     Returns:
-        JSON string
+        JSON string or None
     """
     return encode_json_field(definition)
 
@@ -186,6 +199,70 @@ def serialize_links(links: Optional[Dict[str, Any]]) -> Optional[str]:
         JSON string or None
     """
     return encode_json_field(links)
+
+def merge_type_finalization(
+    stored: Mapping[str, Any],
+    definition_json: Optional[str],
+    description: Optional[str],
+    links_json: Optional[str],
+    file_id: Optional[int]
+) -> TypeFinalization:
+    """
+    Pure: Fill every field not sent to finalize with the value already stored.
+
+    Args:
+        stored: The type's row (definition_json, description, links, file_id)
+        definition_json: Definition JSON sent by the caller (None = keep stored)
+        description: Description sent by the caller (None = keep stored)
+        links_json: Links JSON sent by the caller (None = keep stored)
+        file_id: File ID sent by the caller (None = keep stored)
+
+    Returns:
+        TypeFinalization with the values to write
+    """
+    return TypeFinalization(
+        definition_json=definition_json if definition_json is not None else stored["definition_json"],
+        description=description if description is not None else stored["description"],
+        links_json=links_json if links_json is not None else stored["links"],
+        file_id=file_id if file_id is not None else stored["file_id"]
+    )
+
+
+def is_empty_definition(definition_json: Optional[str]) -> bool:
+    """
+    Pure: Whether stored definition text describes nothing (null, blank, {} or []).
+
+    Args:
+        definition_json: types.definition_json text, or None
+
+    Returns:
+        True when there is no type shape in it
+    """
+    return not decode_json_layers(definition_json)
+
+
+def type_finalization_error(name: str, merged: TypeFinalization) -> Optional[str]:
+    """
+    Pure: Why a type cannot be finalized, or None when it is complete.
+
+    Args:
+        name: Type name, for the message
+        merged: Values about to be written (see merge_type_finalization)
+
+    Returns:
+        Error message naming the empty fields, or None
+    """
+    missing = tuple(
+        field for field, is_missing in (
+            ("definition_json", is_empty_definition(merged.definition_json)),
+            ("description", merged.description is None),
+        ) if is_missing
+    )
+    if not missing:
+        return None
+    return (f"Cannot finalize type '{name}': {', '.join(missing)} not populated. "
+            f"Set at reserve or pass to finalize.")
+
 
 def build_update_query(
     type_id: int,
@@ -334,6 +411,23 @@ def _get_type_file_id(conn: sqlite3.Connection, type_id: int) -> Optional[int]:
     )
     row = cursor.fetchone()
     return row["file_id"] if row else None
+
+
+def _get_finalizable_fields(conn: sqlite3.Connection, type_id: int) -> Optional[sqlite3.Row]:
+    """
+    Effect: Get the stored fields finalize falls back to.
+
+    Args:
+        conn: Database connection
+        type_id: Type ID
+
+    Returns:
+        Row with definition_json, description, links and file_id, or None if not found
+    """
+    return conn.execute(
+        "SELECT definition_json, description, links, file_id FROM types WHERE id = ?",
+        (type_id,)
+    ).fetchone()
 
 
 def _reserve_type_effect(
@@ -720,7 +814,7 @@ def reserve_types(
 def finalize_type(
     type_id: int,
     name: str,
-    definition_json: Dict[str, Any],
+    definition_json: Optional[Dict[str, Any]] = None,
     description: Optional[str] = None,
     links: Optional[Dict[str, Any]] = None,
     file_id: Optional[int] = None,
@@ -731,15 +825,16 @@ def finalize_type(
     Finalize reserved type after creation.
 
     Sets is_reserved=0 to mark type as finalized.
-    Automatically updates file timestamp if file_id provided.
+    A field that is not sent keeps its stored value; an empty definition or a
+    missing description is refused. Updates the timestamp of the type's file.
 
     Args:
         type_id: Reserved type ID
         name: Final type name with _id_xx suffix (unless skip_id_naming=True)
-        definition_json: ADT definition
-        description: Type description (optional)
-        links: Links to related functions (optional)
-        file_id: File ID where type is defined (optional)
+        definition_json: ADT definition (None = keep stored)
+        description: Type description (None = keep stored)
+        links: Links to related functions (None = keep stored)
+        file_id: File ID where type is defined (None = keep stored)
         skip_id_naming: If True, skip ID pattern validation (for MCP tools)
 
     Returns:
@@ -779,41 +874,35 @@ def finalize_type(
                 error=f"File with ID {file_id} not found"
             )
 
-        # Validation gate: merge new values with existing DB values, reject if description still null
-        row = conn.execute(
-            "SELECT description FROM types WHERE id = ?",
-            (type_id,)
-        ).fetchone()
-        if row is None:
+        # Validation gate: merge sent values with the stored row, reject if incomplete
+        stored = _get_finalizable_fields(conn, type_id)
+        if stored is None:
             return FinalizeResult(
                 success=False,
                 error=f"Type with ID {type_id} not found"
             )
 
-        final_description = description if description is not None else row[0]
-        if final_description is None:
-            return FinalizeResult(
-                success=False,
-                error=f"Cannot finalize type '{name}': description not populated. "
-                      f"Set at reserve or pass to finalize."
-            )
+        merged = merge_type_finalization(stored, definition_str, description, links_str, file_id)
+        incomplete = type_finalization_error(name, merged)
+        if incomplete:
+            return FinalizeResult(success=False, error=incomplete)
 
         # Effect: finalize type
         _finalize_type_effect(
             conn,
             type_id,
             name,
-            definition_str,
-            final_description,
-            links_str,
-            file_id
+            merged.definition_json,
+            merged.description,
+            merged.links_json,
+            merged.file_id
         )
 
         conn.close()
 
-        # Effect: update file timestamp if file_id provided
-        if file_id is not None:
-            timestamp_result = update_file_timestamp(file_id, project_root=project_root)
+        # Effect: update the timestamp of the type's file
+        if merged.file_id is not None:
+            timestamp_result = update_file_timestamp(merged.file_id, project_root=project_root)
             if not timestamp_result.success:
                 return FinalizeResult(
                     success=False,
@@ -821,12 +910,15 @@ def finalize_type(
                 )
 
         # Success - fetch return statements from core database
-        return_statements = get_return_statements("finalize_type")
+        code_check = recorded_code_check(project_root, (merged.file_id,), type_ids=(type_id,))
+        return_statements = gate_return_statements(
+            get_return_statements("finalize_type"), {'code_check': code_check})
 
         return FinalizeResult(
             success=True,
             type_id=type_id,
-            file_id=file_id,
+            file_id=merged.file_id,
+            code_check=code_check,
             return_statements=return_statements
         )
 
@@ -849,11 +941,14 @@ def finalize_types(
     Finalize multiple reserved types.
 
     Updates database in transaction. Groups types by file_id for efficient timestamp updates.
+    A field that is not sent keeps its stored value; an empty definition or a
+    missing description refuses the whole batch.
     All finalizations succeed or all fail (atomic operation).
 
     Args:
         types: List of type objects with keys: type_id, name, definition_json, description, links, file_id, skip_id_naming
-               skip_id_naming is optional (defaults to False) and controls per-type validation
+               Only type_id and name are required; skip_id_naming defaults to False and
+               controls per-type validation
 
     Returns:
         FinalizeBatchResult with success status and finalized IDs
@@ -878,7 +973,7 @@ def finalize_types(
 
     # Validate all names and prepare finalization data
     finalizations = []
-    file_ids = set()
+    sent_file_ids = set()
 
     for typ in types:
         type_id = typ.get("type_id")
@@ -900,50 +995,46 @@ def finalize_types(
             )
 
         # Pure: serialize definition and links
-        definition_json = typ.get("definition_json", {})
-        definition_str = serialize_definition(definition_json)
+        definition_str = serialize_definition(typ.get("definition_json"))
         links_str = serialize_links(typ.get("links"))
         description = typ.get("description")
 
         finalizations.append((type_id, name, definition_str, description, links_str, file_id))
         if file_id is not None:
-            file_ids.add(file_id)
+            sent_file_ids.add(file_id)
 
     # Effect: open connection and finalize batch
     project_root = project_root or get_cached_project_root()
     conn = _open_project_connection(project_root)
 
     try:
-        # Validate all file IDs exist
-        for file_id in file_ids:
+        # Validate all sent file IDs exist
+        for file_id in sent_file_ids:
             if not _check_file_exists(conn, file_id):
                 return FinalizeBatchResult(
                     success=False,
                     error=f"File with ID {file_id} not found"
                 )
 
-        # Validation gate: merge new values with DB values, reject if description still null
+        # Validation gate: merge sent values with the stored rows, reject if any incomplete
         validated_finalizations = []
         for typ_id, typ_name, typ_def_str, typ_desc, typ_links_str, typ_file_id in finalizations:
-            row = conn.execute(
-                "SELECT description FROM types WHERE id = ?",
-                (typ_id,)
-            ).fetchone()
-            if row is None:
+            stored = _get_finalizable_fields(conn, typ_id)
+            if stored is None:
                 return FinalizeBatchResult(
                     success=False,
                     error=f"Type with ID {typ_id} not found"
                 )
 
-            final_description = typ_desc if typ_desc is not None else row[0]
-            if final_description is None:
-                return FinalizeBatchResult(
-                    success=False,
-                    error=f"Cannot finalize type '{typ_name}': description not populated. "
-                          f"Set at reserve or pass to finalize."
-                )
+            merged = merge_type_finalization(stored, typ_def_str, typ_desc, typ_links_str, typ_file_id)
+            incomplete = type_finalization_error(typ_name, merged)
+            if incomplete:
+                return FinalizeBatchResult(success=False, error=incomplete)
 
-            validated_finalizations.append((typ_id, typ_name, typ_def_str, final_description, typ_links_str, typ_file_id))
+            validated_finalizations.append((
+                typ_id, typ_name, merged.definition_json, merged.description,
+                merged.links_json, merged.file_id
+            ))
 
         # Effect: finalize all types in transaction
         _finalize_types_batch_effect(conn, validated_finalizations)
@@ -951,7 +1042,7 @@ def finalize_types(
         conn.close()
 
         # Effect: update timestamps for all affected files
-        for file_id in file_ids:
+        for file_id in {f[5] for f in validated_finalizations if f[5] is not None}:
             timestamp_result = update_file_timestamp(file_id, project_root=project_root)
             if not timestamp_result.success:
                 return FinalizeBatchResult(
@@ -960,11 +1051,16 @@ def finalize_types(
                 )
 
         # Success - fetch return statements from core database
-        return_statements = get_return_statements("finalize_types")
+        type_ids = tuple(f[0] for f in finalizations)
+        code_check = recorded_code_check(
+            project_root, tuple(f[5] for f in validated_finalizations), type_ids=type_ids)
+        return_statements = gate_return_statements(
+            get_return_statements("finalize_types"), {'code_check': code_check})
 
         return FinalizeBatchResult(
             success=True,
-            finalized_ids=tuple(f[0] for f in finalizations),
+            finalized_ids=type_ids,
+            code_check=code_check,
             return_statements=return_statements
         )
 
@@ -1082,12 +1178,15 @@ def update_type(
                 )
 
         # Success - fetch return statements from core database
-        return_statements = get_return_statements("update_type")
+        code_check = recorded_code_check(project_root, (timestamp_file_id,), type_ids=(type_id,))
+        return_statements = gate_return_statements(
+            get_return_statements("update_type"), {'code_check': code_check})
 
         return UpdateResult(
             success=True,
             type_id=type_id,
             file_id=timestamp_file_id,
+            code_check=code_check,
             return_statements=return_statements
         )
 

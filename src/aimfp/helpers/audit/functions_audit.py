@@ -9,7 +9,7 @@ Per file, by fidelity:
 - reserved, never finalized: reserved_files (never reported as missing mid-flow)
 - missing (tracked, gone from disk): missing_files
 - untracked file: untracked_files (reconcile_paths catalogs it)
-- full (Python, ast):
+- full (Python via ast, or a file a language reader described):
     missing_functions      public functions in the source, not tracked
     stale_functions        tracked functions the source no longer defines (a
                            module-level `f = partial(...)` / lambda / alias
@@ -26,6 +26,10 @@ Per file, by fidelity:
     missing_type_links     a tracked type named in a function's signature with
                            no types_functions link (role suggested)
     files_without_functions tracked files that define no functions (info)
+- every tracked file, any language (read from the database alone):
+    empty_type_definitions a finalized type whose definition_json is empty, a
+                           warning; a whole-project audit also lists those
+                           whose file_id is null
 - names_only (regex languages): names_only_missing, a warning, since regex
   extraction misses some forms. Nothing stale is ever claimed from it.
 
@@ -45,12 +49,15 @@ from ..catalog.callgraph import (
     assigned_callables, extract_import_bindings, extract_import_origins, module_suffix_index,
     resolution_context, resolve_in, resolve_target,
 )
-from ..catalog.extract import ExtractedFunction, parameter_mismatches
+from ..catalog.extract import ExtractedFunction, function_parameter_mismatches
+from ..catalog.reader_format import ReadFile
+from ..project.types_1 import is_empty_definition
 from .code_index import (
     CodeIndex, FileFacts, build_code_index, build_scope_request, scope_summary,
     tracked_index_from_snapshot, unchecked_files,
 )
 from .exemptions import exempt_index_findings
+from .reader_audit import reader_type_uses
 from .reports import AuditResult, finish_audit
 
 
@@ -180,7 +187,7 @@ def function_findings(
                                        'name': row['name'], 'path': facts.path,
                                        'problem': problem[0], 'fixable': problem[1]})
         if row['parameters'] is not None and row['name'] in defined:
-            problems = parameter_mismatches(decode_json_layers(row['parameters']), defined[row['name']].parameters)
+            problems = function_parameter_mismatches(decode_json_layers(row['parameters']), defined[row['name']])
             if problems:
                 add('param_mismatch', {**ident, 'problems': list(problems),
                                        'code': [p['name'] for p in defined[row['name']].parameters]})
@@ -212,7 +219,8 @@ def type_findings(
     for row in rows:
         ident = {'type_id': row['id'], 'name': row['name'], **where}
         if row['name'] not in defined_names:
-            add('stale_types', ident)
+            if 'types' not in facts.unprovided:
+                add('stale_types', ident)
             continue
         problem = json_encoding_problem(row['definition_json'], 'object')
         if problem and problem[1]:
@@ -299,6 +307,69 @@ def type_link_findings(
     return found
 
 
+def reader_type_link_findings(
+    context: TypeLinkContext,
+    read: ReadFile,
+    function_rows: Tuple[Dict[str, Any], ...],
+) -> List[Dict[str, Any]]:
+    """Pure: type_link_findings for a file a language reader described."""
+    return [
+        {'type_id': type_id, 'type': context.type_names[type_id], 'function_id': row['id'],
+         'function': row['name'], 'path': read.path, 'role': suggest_role(in_params, in_returns, returns)}
+        for type_id, row, in_params, in_returns, returns in reader_type_uses(read, function_rows, context.type_by_file)
+        if (type_id, row['id']) not in context.linked
+    ]
+
+
+def names_defined(facts: FileFacts, tree: Optional[ast.Module]) -> FrozenSet[str]:
+    """Pure: Every name a file defines: a Python module's top level, or all a language reader listed."""
+    if tree is not None:
+        return top_level_names(tree)
+    return (facts.entities.other_names | {fn.name for fn in facts.entities.functions}
+            | {ty.name for ty in facts.entities.types})
+
+
+def missing_type_links_of(index: CodeIndex) -> Tuple[Dict[str, Any], ...]:
+    """Pure: missing_type_links of every fully read, tracked file in scope."""
+    context = type_link_context(index)
+    rows: Dict[int, List[Dict[str, Any]]] = {}
+    for row in index.snapshot.functions:
+        rows.setdefault(row['file_id'], []).append(row)
+    return tuple(
+        link for facts in index.files if facts.fidelity == 'full' and facts.file_id is not None
+        for link in type_link_findings_any(context, index, facts, tuple(rows.get(facts.file_id, ())))
+    )
+
+
+def type_link_findings_any(
+    context: TypeLinkContext,
+    index: CodeIndex,
+    facts: FileFacts,
+    function_rows: Tuple[Dict[str, Any], ...],
+) -> List[Dict[str, Any]]:
+    """Pure: missing_type_links for one file, from its language reader when it has one."""
+    read = index.reads.get(facts.path)
+    return (type_link_findings(context, facts, function_rows) if read is None
+            else reader_type_link_findings(context, read, function_rows))
+
+
+def empty_definition_findings(
+    rows: Tuple[Dict[str, Any], ...],
+    file_id: Optional[int],
+    path: Optional[str],
+) -> Tuple[Dict[str, Any], ...]:
+    """
+    Pure: Finalized types of one file whose definition is empty. Needs no source,
+    so it holds for every language. Reserved types are left out: finalize
+    refuses an empty definition.
+    """
+    return tuple(
+        {'type_id': row['id'], 'name': row['name'], 'file_id': file_id, 'path': path}
+        for row in rows
+        if not row['is_reserved'] and is_empty_definition(row['definition_json'])
+    )
+
+
 def audit_function_findings(index: CodeIndex) -> Dict[str, Tuple[Any, ...]]:
     """Pure: Every function/type/file category for an index."""
     functions_by_file: Dict[int, List[Dict[str, Any]]] = {}
@@ -331,6 +402,8 @@ def audit_function_findings(index: CodeIndex) -> Dict[str, Tuple[Any, ...]]:
                                         'functions': len(facts.entities.functions)}]})
             continue
         function_rows = tuple(functions_by_file.get(facts.file_id, ()))
+        type_rows = tuple(types_by_file.get(facts.file_id, ()))
+        merge({'empty_type_definitions': empty_definition_findings(type_rows, facts.file_id, facts.path)})
         if facts.fidelity == 'names_only':
             tracked = {row['name'] for row in function_rows}
             merge({'names_only_missing': [
@@ -341,17 +414,21 @@ def audit_function_findings(index: CodeIndex) -> Dict[str, Tuple[Any, ...]]:
         if facts.fidelity != 'full':
             continue
         tree = index.trees.get(facts.path)
-        merge(function_findings(facts, function_rows,
-                                frozenset(assigned_callables(tree)) if tree is not None else frozenset()))
-        merge(type_findings(facts, tuple(types_by_file.get(facts.file_id, ())),
-                            top_level_names(index.trees.get(facts.path))))
-        merge({'missing_type_links': type_link_findings(links, facts, function_rows)})
+        merge(function_findings(facts, function_rows, facts.entities.other_names if tree is None
+                                else frozenset(assigned_callables(tree))))
+        merge(type_findings(facts, type_rows, names_defined(facts, tree)))
+        merge({'missing_type_links': type_link_findings_any(links, index, facts, function_rows)})
         if not facts.entities.functions and not function_rows:
             merge({'files_without_functions': [{'file_id': facts.file_id, 'path': facts.path}]})
 
+    if index.scope.whole_project:
+        # Types recorded without a file belong to no path, so only a full audit can list them
+        merge({'empty_type_definitions': empty_definition_findings(
+            tuple(types_by_file.get(None, ())), None, None)})
+
     order = ('missing_files', 'reserved_files', 'untracked_files', 'missing_functions', 'stale_functions',
              'reserved_functions', 'incomplete_functions', 'malformed_json', 'param_mismatch',
-             'missing_types', 'stale_types', 'incomplete_types', 'missing_type_links',
+             'missing_types', 'stale_types', 'incomplete_types', 'empty_type_definitions', 'missing_type_links',
              'names_only_missing', 'files_without_functions')
     collected['stale_functions'] = list(with_move_targets(index, tuple(collected.get('stale_functions', ()))))
     return exempt_index_findings(index, {

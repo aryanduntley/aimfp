@@ -89,6 +89,16 @@
       "applies_to_db": "user_directives",
       "applies_from_version": "1.5",
       "introduced_in": "1.68.0"
+    },
+    {
+      "notice_key": "language_readers_intro",
+      "title": "Tracking is checked as it is recorded, other languages can be checked in full, and some type definitions may need restoring",
+      "message": "WHAT CHANGED:\n- finalize and update tools return code_check when the code has calls, type links or names that are not recorded. It only reports: decide what is right and record it.\n- Audits list files they could not read in full under not_checked, and are not 'clean' while there are any.\n- The watchdog also reports missing type links and descriptions of code that has since changed, and mentions unresolved drift once on a tool result between checkpoints.\n- Languages other than Python can be checked in full through a language reader: a command the project provides, named in the language_readers setting (get_supportive_context(variant='readers') has the format). A reader runs only after the user approves it in their own terminal with `aimfp readers approve`. Never approve one for them.\n- FIXED: finalize_type(s) erased a type's stored definition and file when they were not sent again.\n\nTELL THE USER, then run audit_functions(): empty_type_definitions lists types whose definition is empty, most of them damaged by that bug. OFFER to restore them from the source with update_type(definition_json=..., file_id=...). If the project has not_checked files, offer to set up a reader for that language.",
+      "severity": "info",
+      "action_required": true,
+      "applies_to_db": "project",
+      "applies_from_version": "1.16",
+      "introduced_in": "1.72.0"
     }
   ]
 }

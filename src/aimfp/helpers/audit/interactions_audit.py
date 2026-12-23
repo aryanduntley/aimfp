@@ -38,8 +38,8 @@ the only tracked function stored under that field anywhere (a record built
 with ``Rec(field=target)``), and a call to a non-Python function written as
 ``name(`` in one of the caller's string literals (SQL).
 
-Only full-fidelity (Python) callers are compared. Everything else in scope is
-listed in unchecked_files.
+Callers a language reader described are compared by reader_audit, into the same
+categories. Everything else in scope is listed in unchecked_files.
 """
 
 import ast
@@ -54,10 +54,12 @@ from ..catalog.callgraph import (
     extract_lookup_strings, extract_referenced_names, extract_string_literals, fold_untracked_helpers,
     reachable_untracked_helpers, resolution_context,
 )
+from ..catalog.reader_graph import merge_call_edges, reader_call_edges
 from .code_index import (
     CodeIndex, build_code_index, build_scope_request, scope_summary,
     tracked_index_from_snapshot, unchecked_files,
 )
+from .reader_audit import classify_reader_interactions, reader_caller_paths
 from .reports import AuditResult, finish_audit
 
 
@@ -66,7 +68,7 @@ from .reports import AuditResult, finish_audit
 # ============================================================================
 
 def caller_paths(index: CodeIndex) -> FrozenSet[str]:
-    """Pure: In-scope tracked files whose calls can be checked (full fidelity, parsed)."""
+    """Pure: In-scope tracked Python files whose calls can be checked (full fidelity, parsed)."""
     return frozenset(
         f.path for f in index.files
         if f.fidelity == 'full' and f.file_id is not None and f.path in index.trees
@@ -407,7 +409,8 @@ def interaction_findings(
     dispatch: DispatchEvidence = DispatchEvidence(),
 ) -> Dict[str, Tuple[Any, ...]]:
     """Pure: Every interaction audit category, repoints paired."""
-    found = classify_interactions(index, expected, dispatch)
+    python, read = classify_interactions(index, expected, dispatch), classify_reader_interactions(index, expected)
+    found = {category: items + read[category] for category, items in python.items()}
     repoints, stale, missing = pair_repoints(found['stale'], found['missing'])
     # A target that moved files keeps its name in the caller, so its old edge
     # is unconfirmed rather than stale: pair those as target moves too
@@ -438,7 +441,7 @@ class CodeGraph:
 
 def code_graph(index: CodeIndex) -> CodeGraph:
     """Effect (reads no files: trees are already parsed): the code's graph for in-scope callers."""
-    callers = caller_paths(index)
+    callers, readable = caller_paths(index), reader_caller_paths(index)
     tracked = tracked_index_from_snapshot(index.snapshot)
     context = resolution_context(tracked, index.trees)
 
@@ -446,7 +449,9 @@ def code_graph(index: CodeIndex) -> CodeGraph:
         return path in callers
 
     return CodeGraph(
-        edges=build_call_edges(index.project_root, tracked, include, trees=index.trees, context=context),
+        edges=merge_call_edges(
+            build_call_edges(index.project_root, tracked, include, trees=index.trees, context=context),
+            reader_call_edges(index.reads, tracked, readable.__contains__)),
         dispatch=dispatch_evidence(context, index.trees, include),
     )
 
